@@ -185,10 +185,13 @@ def recover_roster(rows: list[RawRequestRow], import_notice: str) -> list[RawReq
         old_blocker = _MERGE_ISSUE + "\n명단의 이름 재확인: " + _COUNT_ISSUE
         original_issue = original["source_issue"]
         combined = " ".join(filter(None, (original_issue, old_blocker)))
-        if row.source_issue not in ("", combined):
+        # 브라우저는 multipart 폼의 LF를 CRLF로 제출한다.
+        issue = row.source_issue.replace("\r\n", "\n").replace("\r", "\n")
+        if issue not in ("", combined):
             result.append(row)
             continue
-        warning = row.source_warning.removesuffix(old_blocker).rstrip("\n")
+        warning = row.source_warning.replace("\r\n", "\n").replace("\r", "\n")
+        warning = warning.removesuffix(old_blocker).rstrip("\n")
         result.append(
             replace(
                 row,

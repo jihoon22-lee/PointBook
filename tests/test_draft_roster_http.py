@@ -72,6 +72,11 @@ def test_recover_selected_photo_draft_preserves_manual_rows_and_edits(auth_clien
     opened = auth_client.get(url)
     assert "저장된 명단 다시 대조" in opened.text
     values = review_fields(opened)
+    # 브라우저가 재대조 버튼을 누를 때 먼저 multipart로 자동 저장한다.
+    browser_form = {key: value.replace("\n", "\r\n") for key, value in values.items()}
+    autosaved = auth_client.post("/drafts/save", data=browser_form)
+    assert autosaved.status_code == 200
+    values["draft_version"] = str(autosaved.json()["draft_version"])
     values.update(carry_0="123", amount_2="100", note_2="합성\n\n비고")
     recovered = auth_client.post("/monthly/recover-roster", data=values)
     assert recovered.status_code == 200
