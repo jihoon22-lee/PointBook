@@ -99,13 +99,21 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             payload["expected_amount"],
             import_notice=payload.get("import_notice", ""),
         )
+        info = draft_state(draft)
+        if request.query_params.get("roster") == "checked":
+            info["roster_auto"] = sum(state == "auto" for state in review.row_states.values())
+            info["roster_pending"] = sum(
+                row.row_id not in review.linked_people
+                and (review.row_states.get(row.row_id) != "new" or bool(row.source_issue))
+                for row in review.raw_rows
+            )
         return review_response(
             request,
             payload["month"],
             review,
             db=db,
             request_key=draft.request_key,
-            draft_info=draft_state(draft),
+            draft_info=info,
             input_source=payload["source"],
             deactivated=payload["deactivated"],
             absent_bindings=payload.get("absent_bindings", {}),

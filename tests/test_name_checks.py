@@ -76,14 +76,12 @@ def test_row_order_is_not_used_to_assign_name_candidates():
     assert result[1].name == "합성나" and not result[1].source_issue
 
 
-@pytest.mark.parametrize("kind", ["missing", "added", "anchor_changed", "duplicate", "invalid"])
+@pytest.mark.parametrize("kind", ["missing", "anchor_changed", "duplicate", "invalid"])
 def test_unreliable_secondary_rows_never_approve_or_replace_name(kind):
     first = row()
     checked = [row()]
     if kind == "missing":
         checked = []
-    if kind == "added":
-        checked += [row(name="합성추가")]
     if kind == "anchor_changed":
         checked = [row(personal_no="0099")]
     if kind == "duplicate":
@@ -109,6 +107,94 @@ def test_repeated_payment_anchors_compare_name_groups_without_position_guessing(
 def test_valid_point_anchor_does_not_require_team_for_shared_account():
     first = row(point_no="0000 0012", team="", grade="", account_type="shared", personal_no="")
     assert not compare_name_reads([first], [replace(first, point_no="00000012")])[0].source_issue
+
+
+@pytest.mark.parametrize("roster", [False, True])
+def test_missing_recheck_row_leaves_exact_rows_in_original_order(roster):
+    original = [row(name=f"합성{i}", personal_no=f"{i:04}" if roster else "") for i in range(33)]
+    checked = list(reversed(original[1:]))
+
+    result = compare_name_reads(original, checked, roster=roster)
+
+    assert result[0].source_issue
+    assert result[1:] == original[1:]
+    assert [r.row_id for r in result] == [r.row_id for r in original]
+
+
+@pytest.mark.parametrize("number_conflict", [False, True])
+def test_roster_recheck_with_team_suffix_and_extra_heading(number_conflict):
+    from app.services.import_notes import split_notice
+
+    original = [row(name=f"합성{i}", personal_no=f"{i:04}", amount="") for i in range(32)]
+    checked = [replace(item, team="1팀 팀장") for item in reversed(original)]
+    if number_conflict:
+        checked[-1].personal_no = "9999"
+    heading = row(name="합성 팀명", personal_no="", grade="", amount="", source_line="합성 팀 제목")
+    notices = []
+    result = compare_name_reads(original, [heading, *checked], roster=True, notices=notices)
+
+    assert [r.row_id for r in result] == [r.row_id for r in original]
+    assert [r.name for r in result if r.source_issue] == (["합성0"] if number_conflict else [])
+    assert result[1:] == original[1:]
+    assert result[0].personal_no == original[0].personal_no
+    summary, evidence = split_notice(notices[0])
+    assert f"{2 if number_conflict else 1}행" in summary
+    assert heading.source_line in evidence
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"point_no": "00000013"},
+        {"point_no": "잘못된 번호"},
+        {"source_issue": "원문 오류"},
+        {"personal_no": "0099"},
+    ],
+)
+def test_roster_name_and_number_agreement_cannot_override_conflicts(conflict):
+    original = row(point_no="00000012")
+    checked = replace(original, team="1팀 팀장", **conflict)
+    result = compare_name_reads([original], [checked], roster=True)
+    assert result[0].source_issue
+    assert result[0].point_no == original.point_no
+
+
+@pytest.mark.parametrize("repeat_side", ["original", "checked"])
+def test_duplicate_roster_identity_across_different_teams_needs_review(repeat_side):
+    person = row()
+    original, checked = [person], [replace(person, team="1팀 팀장")]
+    (original if repeat_side == "original" else checked).append(replace(person, team="2팀"))
+    assert all(r.source_issue for r in compare_name_reads(original, checked, roster=True))
+
+
+def test_distinct_names_with_shared_personal_number_leave_extra_candidate_in_notice():
+    first, extra = row(), row(name="합성추가")
+    notices = []
+
+    result = compare_name_reads([first], [extra, first], roster=True, notices=notices)
+
+    assert result == [first]
+    assert len(notices) == 1 and extra.name in notices[0] and first.name not in notices[0]
+
+
+@pytest.mark.parametrize("roster", [False, True])
+def test_repeated_point_number_is_not_confirmed_even_when_names_are_unique(roster):
+    first = row(point_no="0000 0012")
+    second = row(name="합성나", point_no="00000012", personal_no="0034")
+    result = compare_name_reads([first, second], [first, second], roster=roster)
+    assert all(r.source_issue for r in result)
+
+
+def test_payment_personal_number_conflict_blocks_only_that_point_row():
+    first = row(point_no="00000012", personal_no="0012")
+    second = row(name="합성나", point_no="00000034", personal_no="0034")
+    checked = [second, replace(first, point_no="0000 0012", personal_no="0099")]
+
+    result = compare_name_reads([first, second], checked)
+
+    assert result[0].source_issue and result[0].personal_no == "0012"
+    assert json.loads(result[0].source_line)["이름 재확인 후보"][0]["personal_no"] == "0099"
+    assert result[1] == second
 
 
 def test_near_name_suggestions_do_not_copy_number_or_replace_name():

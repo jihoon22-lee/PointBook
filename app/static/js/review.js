@@ -142,7 +142,7 @@
   });
   form.addEventListener('submit', function (event) {
     var submitter = event.submitter || document.activeElement;
-    if (submitter && ['/monthly/review', '/monthly/link', '/monthly/choose', '/monthly/new'].indexOf(submitter.getAttribute('formaction')) >= 0) {
+    if (submitter && ['/monthly/review', '/monthly/recover-roster', '/monthly/link', '/monthly/choose', '/monthly/new'].indexOf(submitter.getAttribute('formaction')) >= 0) {
       if (window.pointbookDraft) { event.preventDefault(); window.pointbookDraft.submit(submitter); }
       else if (window.pointbookReviewView) window.pointbookReviewView.capture(submitter);
       return;
