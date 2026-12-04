@@ -19,7 +19,7 @@
   }
   function capture(button) {
     var action = button && button.getAttribute('formaction');
-    if (['/monthly/review', '/monthly/link', '/monthly/choose', '/monthly/new'].indexOf(action) < 0) return;
+    if (['/monthly/review', '/monthly/recover-roster', '/monthly/link', '/monthly/choose', '/monthly/new'].indexOf(action) < 0) return;
     var row = button.closest('tr') || (lastField && lastField.closest('tr'));
     if (!row) {
       var rows = table.tBodies[0].rows;

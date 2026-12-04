@@ -33,6 +33,7 @@ from app.services.drafts import (
     draft_payload,
     draft_state,
     payload_from_form,
+    recover_draft_roster,
     review_and_save_draft,
     verify_draft_for_confirm,
 )
@@ -54,6 +55,7 @@ from app.services.review import (
     raw_rows_from_form,
     review_rows,
 )
+from app.services.roster_recovery import can_recover_roster
 from app.services.sync import ABSENT_ACTIONS, RequestRow, apply_analysis
 from app.services.tenure import tenure_labels
 from app.services.validation import MAX_TOTAL
@@ -201,6 +203,8 @@ def review_response(
         {
             **(draft_info or {}),
             "input_source": input_source,
+            "has_saved_roster": input_source == "image"
+            and can_recover_roster(review.import_notice),
             "draft_keep_days": get_settings().draft_keep_days,
             "rows": review.raw_rows,
             "candidates": candidates,
@@ -484,15 +488,17 @@ async def choose_profile(request: Request, db: Session = Depends(get_db)) -> Res
     return store_review_response(request, db, month, rows, form=form)
 
 
+@router.post("/recover-roster")
 @router.post("/review")
 async def review(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await monthly_form(request)
     month = str(form.get("month", ""))
     try:
-        rows = raw_rows_from_form(form, clear_source_issues=True)
+        recover = request.url.path == "/monthly/recover-roster"
+        rows = raw_rows_from_form(form, clear_source_issues=not recover)
     except ValueError as exc:
         return _error_response(request, db, month, str(exc))
-    return store_review_response(request, db, month, rows, form=form)
+    return store_review_response(request, db, month, rows, form=form, recover=recover)
 
 
 def store_review_response(
@@ -503,6 +509,7 @@ def store_review_response(
     *,
     form: FormData | None = None,
     source: str = "manual",
+    recover: bool = False,
 ) -> Response:
     form = form or FormData()
     source = str(form.get("input_source", source))
@@ -518,7 +525,8 @@ def store_review_response(
     }
     status, message = 200, ""
     try:
-        draft, result = review_and_save_draft(
+        save = recover_draft_roster if recover else review_and_save_draft
+        draft, result = save(
             db,
             owner_id=int(request.session["admin_id"]),
             payload=draft_payload(
@@ -537,7 +545,7 @@ def store_review_response(
             version=info["draft_version"],
         )
         info = draft_state(draft)
-        status = 400 if result.errors else 200
+        status = 400 if result.errors and not recover else 200
     except DraftError as exc:
         status, message = exc.status, str(exc)
     except Exception:  # noqa: BLE001 - 초안 실패는 원문을 보존하고 안전하게 알린다.
@@ -547,7 +555,8 @@ def store_review_response(
             "초안을 저장하지 못했습니다. 화면의 입력을 보존했습니다. 다시 저장하세요.",
         )
     if status == 200 and info.get("draft_saved_at"):
-        return RedirectResponse("/drafts/" + str(info["draft_id"]), status_code=303)
+        url = "/drafts/" + str(info["draft_id"])
+        return RedirectResponse(url + ("?roster=checked" if recover else ""), status_code=303)
     if result is None:
         # 저장 실패도 제출 원문을 현재 기준으로 보여준다. 성공 경로는 잠금 안 검수만 쓴다.
         result = review_rows(

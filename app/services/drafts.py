@@ -28,6 +28,7 @@ from app.services.review import (
     raw_rows_from_form,
     review_rows,
 )
+from app.services.roster_recovery import can_recover_roster, recover_roster
 
 MAX_DRAFT_BYTES = 16 * 1024 * 1024
 SOURCES = {"manual", "paste", "image", "xlsx"}
@@ -162,6 +163,45 @@ def review_and_save_draft(
         draft_id=draft_id,
         version=version,
         issue_review_token=True,
+    )
+
+
+def recover_draft_roster(
+    db: Session,
+    *,
+    owner_id: int,
+    request_key: str,
+    draft_id: str,
+    version: str,
+    payload: dict[str, Any] | None = None,
+) -> tuple[MonthlyDraft, Review]:
+    draft = verify_draft_for_confirm(
+        db, draft_id=draft_id, owner_id=owner_id, version=version, request_key=request_key
+    )
+    saved = json.loads(draft.payload_json)
+    notice = saved.get("import_notice", "")
+    if saved["source"] != "image" or not can_recover_roster(notice):
+        raise DraftError("이 초안에는 다시 대조할 명단 원문이 없습니다.")
+    # 버튼을 누르기 직전의 편집값도 보존하고, 판독 근거는 같은 서버 초안에서만 가져온다.
+    payload = dict(saved if payload is None else payload)
+    if payload["month"] != saved["month"] or payload["source"] != saved["source"]:
+        raise DraftError("저장된 사진 초안의 처리 월과 입력 출처를 확인하세요.")
+    originals = {row["row_id"]: row for row in saved["rows"]}
+    rows = [RawRequestRow(**row) for row in payload["rows"]]
+    for row in rows:
+        original = originals.get(row.row_id, {})
+        row.source_line = original.get("source_line", "")
+        row.source_warning = original.get("source_warning", "")
+        row.source_issue = original.get("source_issue", "")
+    payload["rows"] = [stored_row(row) for row in recover_roster(rows, notice)]
+    payload["import_notice"] = notice
+    return review_and_save_draft(
+        db,
+        owner_id=owner_id,
+        request_key=request_key,
+        draft_id=draft_id,
+        version=version,
+        payload=payload,
     )
 
 

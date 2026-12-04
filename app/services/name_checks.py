@@ -1,6 +1,7 @@
 """독립 이름 재판독을 대조한다. 후보는 이름/번호/장부를 자동 변경하지 않는다."""
 
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import replace
 
@@ -32,8 +33,11 @@ def similar_final_consonant(left: str, right: str) -> bool:
 
 def _anchor(row: RawRequestRow, *, roster: bool) -> tuple[str, ...] | None:
     """이름을 제외한 표 안의 근거. 단순 행 위치로는 대응하지 않는다."""
-    if row.source_issue or not row.name.strip():
+    if not row.name.strip():
         return None
+    if roster:
+        number = row.personal_no.strip()
+        return ("roster", number) if re.fullmatch(r"[0-9]{4}", number) else None
     if row.point_no.strip():
         try:
             return ("point", normalize_point_no(row.point_no))
@@ -42,15 +46,61 @@ def _anchor(row: RawRequestRow, *, roster: bool) -> tuple[str, ...] | None:
     if not row.team.strip() or not row.grade.strip():
         return None
     profile = (row.team.strip(), normalized_grade(row.grade))
-    if roster:
-        if not row.personal_no.strip():
-            return None
-        return ("roster", *profile, row.personal_no.strip())
     try:
         amount = str(parse_money(row.amount))
     except ValueError:
         return None
     return ("payment", *profile, amount, row.personal_no.strip())
+
+
+class _NameRead:
+    """각 판독의 근거 그룹·이름별 후보와 중복 포인트번호를 색인한다."""
+
+    def __init__(self, rows: list[RawRequestRow], *, roster: bool) -> None:
+        self.groups: dict[tuple[str, ...], list[RawRequestRow]] = defaultdict(list)
+        self.names: dict[tuple[str, ...], list[RawRequestRow]] = defaultdict(list)
+        self.point_counts: Counter[str] = Counter()
+        for row in rows:
+            if row.point_no.strip():
+                try:
+                    self.point_counts[normalize_point_no(row.point_no)] += 1
+                except ValueError:
+                    pass
+            anchor = _anchor(row, roster=roster)
+            if anchor is not None:
+                self.groups[anchor].append(row)
+                self.names[(*anchor, row.name.strip())].append(row)
+
+    def point(self, row: RawRequestRow) -> str | None:
+        """빈 번호는 허용하고, 잘못되거나 여러 행에서 쓴 번호는 확인 대상으로 남긴다."""
+        if not row.point_no.strip():
+            return ""
+        try:
+            number = normalize_point_no(row.point_no)
+        except ValueError:
+            return None
+        return number if self.point_counts[number] == 1 else None
+
+    def exact_candidate(
+        self, row: RawRequestRow, anchor: tuple[str, ...], checked: "_NameRead"
+    ) -> RawRequestRow | None:
+        key = (*anchor, row.name.strip())
+        candidates = checked.names.get(key, [])
+        if row.source_issue or len(self.names[key]) != 1 or len(candidates) != 1:
+            return None
+        other = candidates[0]
+        personal_no, checked_no = row.personal_no.strip(), other.personal_no.strip()
+        if personal_no and checked_no and personal_no != checked_no:
+            return None
+        left, right = self.point(row), checked.point(other)
+        if (
+            other.source_issue
+            or left is None
+            or right is None
+            or (left and right and left != right)
+        ):
+            return None
+        return other
 
 
 def _evidence(row: RawRequestRow) -> dict[str, str]:
@@ -96,52 +146,29 @@ def compare_name_reads(
     roster: bool = False,
     notices: list[str] | None = None,
 ) -> list[RawRequestRow]:
-    """순서 변경은 허용하되 행 수·근거·이름의 유일 대응이 맞을 때만 불일치를 해제한다."""
-    first: dict[tuple[str, ...], list[RawRequestRow]] = defaultdict(list)
-    second: dict[tuple[str, ...], list[RawRequestRow]] = defaultdict(list)
-    for rows, groups in ((original, first), (checked, second)):
-        for row in rows:
-            anchor = _anchor(row, roster=roster)
-            if anchor is not None:
-                groups[anchor].append(row)
-    first_counts = {
-        anchor: Counter(row.name.strip() for row in rows) for anchor, rows in first.items()
-    }
-    second_counts = {
-        anchor: Counter(row.name.strip() for row in rows) for anchor, rows in second.items()
-    }
-    unmatched = [row for row in checked if _anchor(row, roster=roster) not in first]
-    if notices is not None and unmatched:
-        label = "개인번호 명단" if roster else "지급표"
-        notices.append(
-            f"{label} 이름 재확인에서 기존 행과 대응하지 못한 {len(unmatched)}행이 있습니다. "
-            "아래 원문을 대조하세요. 이 결과로 요청서 행을 추가하거나 이름을 바꾸지 않았습니다."
-            + EVIDENCE_MARKER
-            + json.dumps(
-                {f"{label} 이름 재판독 미대응 행": [_evidence(row) for row in unmatched]},
-                ensure_ascii=False,
-            )
-        )
+    """두 판독에서 근거와 이름이 유일하게 일치하는 행을 개별 확인한다."""
+    first = _NameRead(original, roster=roster)
+    second = _NameRead(checked, roster=roster)
+    matched: set[int] = set()
     result = []
     for row in original:
         anchor = _anchor(row, roster=roster)
-        candidates = second.get(anchor, []) if anchor is not None else []
-        initial = first.get(anchor, []) if anchor is not None else []
-        same_count = len(original) == len(checked) and len(initial) == len(candidates)
-        first_names = first_counts.get(anchor, Counter()) if anchor is not None else Counter()
-        second_names = second_counts.get(anchor, Counter()) if anchor is not None else Counter()
+        candidates = second.groups.get(anchor, []) if anchor is not None else []
+        if anchor is not None:
+            other = first.exact_candidate(row, anchor, second)
+            if other is not None:
+                matched.add(id(other))
+                result.append(replace(row))
+                continue
         if (
-            same_count
-            and row.name.strip()
-            and first_names[row.name.strip()] == second_names[row.name.strip()] == 1
+            anchor is not None
+            and len(first.groups[anchor]) == len(candidates) == 1
+            and row.name.strip() != candidates[0].name.strip()
         ):
-            result.append(replace(row))
-            continue
-        if same_count and len(initial) == len(candidates) == 1:
             message = f"이름 확인: 처음 인식 ‘{row.name}’ / 재확인 ‘{candidates[0].name}’. 원본 사진과 대조해 사용할 이름을 확인하세요."
         else:
             names = ", ".join(other.name for other in candidates[:MAX_NAME_CANDIDATES])
-            message = "이름 재확인의 행 수·팀·계급·번호/금액이 다르거나 중복됩니다. 원본에서 이름과 행을 확인하세요."
+            message = "이름 재확인의 팀·계급·번호/금액이 다르거나 대응 행이 없거나 중복됩니다. 원본에서 이름과 행을 확인하세요."
             if names:
                 message += f" 같은 근거의 후보: {names}" + (
                     f" 외 {len(candidates) - MAX_NAME_CANDIDATES}명"
@@ -149,4 +176,21 @@ def compare_name_reads(
                     else ""
                 )
         result.append(require_name_review(row, message, candidates))
+    unmatched = [row for row in checked if id(row) not in matched]
+    if notices is not None and unmatched:
+        label = "개인번호 명단" if roster else "지급표"
+        notices.append(
+            f"{label} 이름 재확인에서 기존 행과 대응하지 못한 {len(unmatched)}행이 있습니다. "
+            "아래 원문을 대조하세요. 이 결과로 요청서 행을 추가하거나 이름을 바꾸지 않았습니다."
+            + EVIDENCE_MARKER
+            + json.dumps(
+                {
+                    f"{label} 이름 재판독 미대응 행": [
+                        _evidence(row) | ({"원문": row.source_line} if row.source_line else {})
+                        for row in unmatched
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
     return result
