@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from starlette.datastructures import FormData
 
 from app.auth import require_login
@@ -15,7 +15,13 @@ from app.db import get_db
 from app.models import AdminUser, BalanceRecord, BalanceRevision, LedgerOperation, Person
 from app.services.dates import current_month
 from app.services.identifiers import format_point_no
-from app.services.integrity import apply_repair, inspect_ledger, person_labels, repair_plan
+from app.services.integrity import (
+    IntegrityReport,
+    apply_repair,
+    inspect_ledger,
+    person_labels,
+    repair_plan,
+)
 from app.services.ledger import (
     LedgerConflict,
     LedgerPlan,
@@ -99,8 +105,9 @@ def _form(
     plan: LedgerPlan | None = None,
     error: str = "",
     status: int = 200,
+    person: Person | None = None,
 ) -> Response:
-    person = _person(db, person_id)
+    person = person if person is not None else _person(db, person_id)
     if person is None:
         return render(
             request,
@@ -231,7 +238,14 @@ def operation_detail(
 def correction_form(
     person_id: int, request: Request, month: str = "", db: Session = Depends(get_db)
 ) -> Response:
-    person = _person(db, person_id)
+    person = db.scalar(
+        select(Person)
+        .options(
+            joinedload(Person.team),
+            selectinload(Person.balances).joinedload(BalanceRecord.snapshot),
+        )
+        .where(Person.id == person_id)
+    )
     if person is None:
         return RedirectResponse("/people", status_code=303)
     records = sorted(person.balances, key=lambda r: r.snapshot.month, reverse=True)
@@ -247,7 +261,7 @@ def correction_form(
         "request_key": uuid.uuid4().hex,
         "plan_token": "",
     }
-    return _form(request, db, "correction", person_id, values)
+    return _form(request, db, "correction", person_id, values, person=person)
 
 
 @router.get("/adjust/{person_id}")
@@ -366,6 +380,7 @@ def _integrity_page(
     *,
     values: dict[str, str] | None = None,
     plan: LedgerPlan | None = None,
+    report: IntegrityReport | None = None,
     error: str = "",
     status: int = 200,
 ) -> Response:
@@ -373,7 +388,7 @@ def _integrity_page(
         request,
         "ledger_integrity.html",
         {
-            "report": inspect_ledger(db),
+            "report": report if report is not None else inspect_ledger(db),
             "plan": plan,
             "person_labels": person_labels(
                 db,
@@ -402,8 +417,13 @@ async def repair_preview(request: Request, db: Session = Depends(get_db)) -> Res
 
 def _repair_preview_sync(request: Request, db: Session, values: dict[str, str]) -> Response:
     try:
-        plan = repair_plan(db, reason=values["reason"], request_key=values["request_key"])
-        return _integrity_page(request, db, values=values, plan=plan)
+        report = inspect_ledger(db)
+        plan = repair_plan(
+            db, reason=values["reason"], request_key=values["request_key"], report=report
+        )
+        return _integrity_page(request, db, values=values, plan=plan, report=report)
+    except LedgerConflict as exc:
+        return _integrity_page(request, db, values=values, error=str(exc), status=409)
     except ValueError as exc:
         return _integrity_page(request, db, values=values, error=str(exc), status=400)
 

@@ -20,6 +20,7 @@ from app.services.drafts import (
     payload_from_form,
     save_draft,
 )
+from app.services.ledger import ledger_version
 from app.services.parsing import MAX_REVIEW_FORM_FIELDS, RawRequestRow
 from app.services.review import review_rows
 from app.template_utils import render
@@ -27,24 +28,29 @@ from app.template_utils import render
 router = APIRouter(prefix="/drafts", dependencies=[Depends(require_login)], tags=["drafts"])
 
 
-@router.get("")
-def draft_list(request: Request, db: Session = Depends(get_db)) -> Response:
-    entries = list(
+def _active_drafts(db: Session, owner_id: int) -> list[MonthlyDraft]:
+    return list(
         db.scalars(
             select(MonthlyDraft)
             .where(
-                MonthlyDraft.owner_id == int(request.session["admin_id"]),
+                MonthlyDraft.owner_id == owner_id,
                 MonthlyDraft.status == "active",
                 MonthlyDraft.expires_at > utcnow(),
             )
             .order_by(MonthlyDraft.updated_at.desc())
         )
     )
+
+
+@router.get("")
+def draft_list(request: Request, db: Session = Depends(get_db)) -> Response:
+    owner_id = int(request.session["admin_id"])
     return render(
         request,
         "drafts.html",
         {
-            "entries": entries,
+            "entries": _active_drafts(db, owner_id),
+            "current_ledger_version": ledger_version(db),
             "keep_days": get_settings().draft_keep_days,
             "max_active": get_settings().draft_max_active,
         },
@@ -126,14 +132,16 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             preserved_absent_carries=payload.get("preserved_absent_carries", []),
             expected_count=payload["expected_count"],
             expected_amount=payload["expected_amount"],
-            message="저장된 입력을 복구했습니다. 현재 기준의 변경 예상을 확인한 뒤 확정하세요.",
+            notice="저장된 입력을 복구했습니다. 현재 기준의 변경 예상을 확인한 뒤 확정하세요.",
         )
     except DraftError as exc:
+        owner_id = int(request.session["admin_id"])
         return render(
             request,
             "drafts.html",
             {
-                "entries": [],
+                "entries": _active_drafts(db, owner_id),
+                "current_ledger_version": ledger_version(db),
                 "error": str(exc),
                 "keep_days": get_settings().draft_keep_days,
                 "max_active": get_settings().draft_max_active,
@@ -160,11 +168,13 @@ def _draft_delete_sync(draft_id: str, request: Request, db: Session, form: FormD
         )
         return RedirectResponse("/drafts", status_code=303)
     except DraftError as exc:
+        owner_id = int(request.session["admin_id"])
         return render(
             request,
             "drafts.html",
             {
-                "entries": [],
+                "entries": _active_drafts(db, owner_id),
+                "current_ledger_version": ledger_version(db),
                 "error": str(exc),
                 "keep_days": get_settings().draft_keep_days,
                 "max_active": get_settings().draft_max_active,

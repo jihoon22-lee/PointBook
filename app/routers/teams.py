@@ -5,13 +5,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from sqlalchemy import case, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import case, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth import require_login
 from app.db import get_db
-from app.models import Person, Team
+from app.models import LedgerState, Person, Team
 from app.services.backup import BackupError, backup_database
 from app.services.history import profile_for_person
 from app.services.ledger import add_operation, start_write
@@ -38,6 +38,30 @@ class TeamSummary:
     @property
     def total_balance(self) -> int:
         return self.active_balance + self.inactive_balance + self.shared_balance
+
+
+def _summarize_team(team: Team, members: list[Person]) -> TeamSummary:
+    summary = TeamSummary(team, 0, 0, 0, 0, 0, 0, 0)
+    for person in members:
+        total = person.current_carry_balance + person.current_amount
+        if person.account_type == "shared":
+            summary.shared_count += 1
+            summary.shared_balance += total
+            continue
+        summary.total_count += 1
+        if person.status == "active":
+            summary.active_count += 1
+            summary.active_balance += total
+        else:
+            summary.inactive_count += 1
+            summary.inactive_balance += total
+    return summary
+
+
+def _bump_ledger_version(db: Session) -> None:
+    db.execute(
+        update(LedgerState).where(LedgerState.id == 1).values(version=LedgerState.version + 1)
+    )
 
 
 def _team_summaries(db: Session) -> list[TeamSummary]:
@@ -151,9 +175,7 @@ def team_detail(
             "sort": sort,
             "direction": direction,
             "tenures": tenure_labels(db, members),
-            "summary": next(
-                summary for summary in _team_summaries(db) if summary.team.id == team_id
-            ),
+            "summary": _summarize_team(team, members),
         },
     )
 
@@ -167,13 +189,13 @@ def create_team(
 ) -> Response:
     name = name.strip()
     color = color.strip().lower()
-    if not name:
+    if not name or len(name) > 50:
         return render(
             request,
             "teams.html",
             _team_page_context(
                 db,
-                "팀 이름을 입력해 주세요.",
+                "팀 이름은 1~50자로 입력해 주세요." if name else "팀 이름을 입력해 주세요.",
                 color if COLOR_PATTERN.fullmatch(color) else TEAM_COLORS[0],
             ),
             400,
@@ -185,15 +207,35 @@ def create_team(
             _team_page_context(db, "올바른 색상을 선택해 주세요."),
             400,
         )
-    if db.scalar(select(Team).where(Team.name == name)) is not None:
+    try:
+        start_write(db)
+        if db.scalar(select(Team).where(Team.name == name)) is not None:
+            db.rollback()
+            return render(
+                request,
+                "teams.html",
+                _team_page_context(db, f"팀 '{name}' 은(는) 이미 존재합니다.", color),
+                400,
+            )
+        db.add(Team(name=name, color=color))
+        _bump_ledger_version(db)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
         return render(
             request,
             "teams.html",
             _team_page_context(db, f"팀 '{name}' 은(는) 이미 존재합니다.", color),
-            400,
+            409,
         )
-    db.add(Team(name=name, color=color))
-    db.commit()
+    except OperationalError:
+        db.rollback()
+        return render(
+            request,
+            "teams.html",
+            _team_page_context(db, "다른 작업과 충돌했습니다. 잠시 후 다시 시도해 주세요.", color),
+            409,
+        )
     return RedirectResponse("/teams", status_code=303)
 
 
@@ -204,9 +246,6 @@ def update_team_color(
     color: str = Form(...),
     db: Session = Depends(get_db),
 ) -> Response:
-    team = db.get(Team, team_id)
-    if team is None:
-        return RedirectResponse("/teams", status_code=303)
     color = color.strip().lower()
     if COLOR_PATTERN.fullmatch(color) is None:
         if request.headers.get("accept") == "application/json":
@@ -217,8 +256,27 @@ def update_team_color(
             _team_page_context(db, "올바른 색상을 선택해 주세요."),
             400,
         )
-    team.color = color
-    db.commit()
+    try:
+        start_write(db)
+        team = db.get(Team, team_id)
+        if team is None:
+            db.rollback()
+            return RedirectResponse("/teams", status_code=303)
+        team.color = color
+        _bump_ledger_version(db)
+        db.commit()
+    except OperationalError:
+        db.rollback()
+        if request.headers.get("accept") == "application/json":
+            return JSONResponse(
+                {"error": "다른 작업과 충돌했습니다. 잠시 후 다시 시도해 주세요."}, status_code=409
+            )
+        return render(
+            request,
+            "teams.html",
+            _team_page_context(db, "다른 작업과 충돌했습니다. 잠시 후 다시 시도해 주세요."),
+            409,
+        )
     if request.headers.get("accept") == "application/json":
         return JSONResponse({"color": team.color})
     return RedirectResponse("/teams", status_code=303)

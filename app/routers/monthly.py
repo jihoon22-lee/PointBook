@@ -176,6 +176,7 @@ def review_response(
     expected_count: str = "",
     expected_amount: str = "",
     message: str = "",
+    notice: str = "",
     status: int = 200,
     db: Session | None = None,
 ) -> Response:
@@ -257,6 +258,7 @@ def review_response(
             "preserved_absent_carries": preserved_entries(absent.preserved),
             "obsolete_carries": obsolete,
             "error": message,
+            "notice": notice,
         },
         status,
     )
@@ -407,7 +409,11 @@ def _link_person_sync(request: Request, db: Session, form: FormData) -> Response
         )
         if person is None or person.version != version:
             raise ValueError("선택한 인원 정보가 변경되었습니다. 다시 검수하여 후보를 확인하세요.")
-        if row.point_no != person.point_no:
+        try:
+            current_point = normalize_point_no(row.point_no)
+        except ValueError:
+            current_point = ""
+        if current_point != person.point_no:
             reset_target(row)
         row.point_no = person.point_no
         row.link_state = f"manual:{person.point_no}"

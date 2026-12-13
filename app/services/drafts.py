@@ -397,8 +397,13 @@ def clean_expired() -> None:
     from app import db as db_module
 
     with db_module.SessionLocal() as db:
-        _prune_expired(db)
-        db.commit()
+        try:
+            start_write(db)
+            _prune_expired(db)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
 
 
 async def cleanup_loop() -> None:
@@ -413,7 +418,12 @@ async def cleanup_loop() -> None:
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
-            await worker
+            try:
+                await worker
+            except Exception as exc:  # noqa: BLE001
+                get_logger().warning("종료 중 만료 초안 정리 실패(%s).", type(exc).__name__)
             raise
-        except Exception:  # noqa: BLE001
-            get_logger().warning("만료 초안 정리에 실패했습니다. 다음 주기에 재시도합니다.")
+        except Exception as exc:  # noqa: BLE001
+            get_logger().warning(
+                "만료 초안 정리에 실패했습니다(%s). 다음 주기에 재시도합니다.", type(exc).__name__
+            )

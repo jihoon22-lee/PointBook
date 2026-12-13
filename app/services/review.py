@@ -21,7 +21,7 @@ from app.models import (
     Team,
 )
 from app.services.absent_carries import matches_binding
-from app.services.balance import previous_totals
+from app.services.balance import compute_total, previous_totals
 from app.services.carry_inputs import parse_carry_input
 from app.services.dates import current_month, validate_month
 from app.services.identifiers import format_point_no, normalize_point_no
@@ -149,17 +149,30 @@ def database_fingerprint(db: Session) -> str:
         ).order_by(Person.id)
     ).all()
     teams = db.execute(select(Team.id, Team.name, Team.color).order_by(Team.id)).all()
+    # 월별 집계 쿼리로 수만 행의 과거 기록을 Python으로 끌어오지 않고 변경을 감지한다.
     balances = db.execute(
         select(
-            BalanceRecord.id,
-            BalanceRecord.version,
-            BalanceRecord.person_id,
             BalanceRecord.snapshot_id,
-            BalanceRecord.carry_balance,
-            BalanceRecord.amount,
-            BalanceRecord.usage,
-            BalanceRecord.total,
-        ).order_by(BalanceRecord.id)
+            func.count(BalanceRecord.id),
+            func.coalesce(func.max(BalanceRecord.id), 0),
+            func.coalesce(func.sum(BalanceRecord.version), 0),
+            func.coalesce(func.sum(BalanceRecord.carry_balance), 0),
+            func.coalesce(func.sum(BalanceRecord.amount), 0),
+            func.coalesce(func.sum(BalanceRecord.usage), 0),
+            func.coalesce(func.sum(BalanceRecord.total), 0),
+        )
+        .group_by(BalanceRecord.snapshot_id)
+        .order_by(BalanceRecord.snapshot_id)
+    ).all()
+    adjustments = db.execute(
+        select(
+            BalanceAdjustment.month,
+            func.count(BalanceAdjustment.id),
+            func.coalesce(func.max(BalanceAdjustment.id), 0),
+            func.coalesce(func.sum(BalanceAdjustment.total), 0),
+        )
+        .group_by(BalanceAdjustment.month)
+        .order_by(BalanceAdjustment.month)
     ).all()
     months = db.execute(
         select(
@@ -170,7 +183,10 @@ def database_fingerprint(db: Session) -> str:
         ).order_by(MonthlySnapshot.id)
     ).all()
     version = db.scalar(select(LedgerState.version).where(LedgerState.id == 1))
-    value = [version, *[[list(r) for r in group] for group in (people, teams, balances, months)]]
+    value = [
+        version,
+        *[[list(r) for r in group] for group in (people, teams, balances, adjustments, months)],
+    ]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -273,10 +289,14 @@ def review_rows(
         if manual and normalized_point != manual[1]:
             raw.link_state, raw.carry = "manual", ""
         if automatic:
-            if raw.point_no != automatic[1]:
+            if normalized_point != automatic[1]:
                 # 직접 번호를 바꾸거나 비우면 그 선택을 유지한다.
                 raw.link_state, raw.carry = "manual", ""
-            elif signature != automatic[2] or len(exact) != 1 or exact[0].point_no != raw.point_no:
+            elif (
+                signature != automatic[2]
+                or len(exact) != 1
+                or exact[0].point_no != normalized_point
+            ):
                 raw.point_no, raw.link_state, raw.carry = "", "", ""
         if (
             not raw.point_no.strip()
@@ -471,7 +491,9 @@ def carry_values(
     errors: dict[str, str] = {}
     for index, (raw, row) in enumerate(zip(review.raw_rows, review.rows, strict=True)):
         try:
-            values[row.point_no] = parse_balance(raw.carry, label="이월 잔액")
+            carry = parse_balance(raw.carry, label="이월 잔액")
+            compute_total(row.amount, carry)
+            values[row.point_no] = carry
         except ValueError as exc:
             errors[raw.row_id] = f"{row.name}: {exc}"
             review.error_fields[raw.row_id] = f"carry_{index}"

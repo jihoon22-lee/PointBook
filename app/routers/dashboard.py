@@ -4,11 +4,11 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.auth import require_login
 from app.db import get_db
-from app.models import Team
+from app.models import Person, Team
 from app.services import stats
 from app.services.dates import current_month
 from app.services.observations import observation_events
@@ -48,7 +48,8 @@ def dashboard(
                 raise ValueError("정정판 작업 번호는 0 이상의 정수여야 합니다.")
             requested_operation = int(operation_id)
         cutoff = stats.report_cutoff(db) if requested_operation is None else requested_operation
-        # 보고서와 추이는 같은 정정판의 관측을 쓰므로 한 번만 읽는다.
+        # 보고서와 추이는 같은 정정판의 관측·인원 마스터를 한 번만 읽는다.
+        people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
         events = observation_events(db, operation_id=cutoff)
         result = stats.report(
             db,
@@ -59,6 +60,7 @@ def dashboard(
             team_name if team_name else None,
             cutoff,
             all_events=events,
+            people=people,
         )
         stats.sort_report(result, sort_by, direction)
         trend_data = stats.trend(
@@ -69,6 +71,7 @@ def dashboard(
             person_id=person_id,
             team_name=team_name or None,
             all_events=events,
+            people=people,
         )
     except ValueError as exc:
         return render(

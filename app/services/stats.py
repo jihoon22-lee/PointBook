@@ -317,6 +317,7 @@ def report(
     operation_id: int | None = None,
     *,
     all_events: list[Observation] | None = None,
+    people: dict[int, Person] | None = None,
 ) -> Report:
     """화면·Excel 공통 계약. 금액/usage는 선택월 실제 월간 기록, 잔액은 선택한 관측 범위다.
 
@@ -328,17 +329,19 @@ def report(
     if scope not in {"observed", "as_of"} or account_type not in {"person", "shared", "all"}:
         raise ValueError("올바른 잔액 범위와 계정 유형을 선택해 주세요.")
     operation_id = report_cutoff(db) if operation_id is None else operation_id
-    people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
+    if people is None:
+        people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
     events = (
         [event for event in all_events if event.month == month]
         if all_events is not None
         else observation_events(db, month=month, operation_id=operation_id)
     )
-    balances = (
-        {o.person_id: o for o in events}
-        if scope == "observed"
+    as_of_balances = (
+        {o.person_id: o for o in all_events if o.month <= month}
+        if all_events is not None
         else latest_observations(db, through_month=month, operation_id=operation_id)
     )
+    balances = {o.person_id: o for o in events} if scope == "observed" else as_of_balances
     result = _assemble(
         month, scope, account_type, operation_id, people, events, balances, person_id, team_name
     )
@@ -352,7 +355,7 @@ def report(
             operation_id,
             people,
             events,
-            latest_observations(db, through_month=month, operation_id=operation_id),
+            as_of_balances,
             person_id,
             team_name,
         )
@@ -395,12 +398,14 @@ def trend(
     person_id: int | None = None,
     team_name: str | None = None,
     all_events: list[Observation] | None = None,
+    people: dict[int, Person] | None = None,
 ) -> list[MonthSummary]:
     """기간 길이에 비례하는 추가 쿼리 없이 모든 실제 관측 달의 추이를 만든다."""
     if scope not in {"observed", "as_of"} or account_type not in {"person", "shared", "all"}:
         raise ValueError("올바른 잔액 범위와 계정 유형을 선택해 주세요.")
     operation_id = report_cutoff(db) if operation_id is None else operation_id
-    people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
+    if people is None:
+        people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
     events = (
         all_events if all_events is not None else observation_events(db, operation_id=operation_id)
     )
