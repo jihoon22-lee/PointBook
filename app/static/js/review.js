@@ -53,7 +53,8 @@
     var row = input.closest('tr');
     var name = row && row.querySelector('[data-field="name"]');
     var balanceLabel = input.closest('.balance-item');
-    var label = name ? name.value + '의 이월 잔액' : (balanceLabel ? balanceLabel.querySelector('label') : input.closest('label') || input).textContent.trim();
+    var label = (name && name.value.trim()) ? name.value.trim() + '의 이월 잔액'
+      : (row ? (row.rowIndex + '행 이월 잔액') : (balanceLabel ? balanceLabel.querySelector('label') : input.closest('label') || input).textContent.trim());
     showError((label || '필수 입력') + ': ' + input.validationMessage, input);
     reveal(input);
   }, true);
@@ -81,11 +82,25 @@
     changed();
   });
   form.addEventListener('change', function (event) {
-    if (event.target.tagName === 'SELECT' && event.target.name) changed();
+    if (event.target.tagName === 'SELECT' && event.target.name && event.target.getAttribute('data-field') !== 'link_person') changed();
+  });
+  form.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    var el = event.target;
+    if (!el || el.tagName !== 'INPUT' || el.type === 'checkbox' || el.type === 'submit' || el.type === 'button') return;
+    var fieldName = el.name || '';
+    if (fieldName.indexOf('carry_') === 0 || fieldName.indexOf('deactivated_carry_') === 0) return;
+    event.preventDefault();
+    var reviewButton = form.querySelector('[formaction="/monthly/review"]');
+    if (reviewButton && form.requestSubmit) form.requestSubmit(reviewButton);
   });
   function reindex() {
-    var rows = table.tBodies[0].rows;
+    var rows = Array.prototype.slice.call(table.tBodies[0].rows);
+    rows.sort(function (a, b) {
+      return Number(a.getAttribute('data-original-order') || 0) - Number(b.getAttribute('data-original-order') || 0);
+    });
     for (var i = 0; i < rows.length; i++) {
+      rows[i].setAttribute('data-original-order', String(i));
       var fields = rows[i].querySelectorAll('[data-field]');
       for (var j = 0; j < fields.length; j++) {
         fields[j].name = fields[j].getAttribute('data-field') + '_' + i;
@@ -113,6 +128,12 @@
   document.getElementById('add-row').addEventListener('click', function () {
     var tr = document.createElement('tr');
     var id = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+    var maxOrder = -1;
+    Array.prototype.forEach.call(table.tBodies[0].rows, function (item) {
+      var ord = Number(item.getAttribute('data-original-order') || 0);
+      if (ord > maxOrder) maxOrder = ord;
+    });
+    tr.setAttribute('data-original-order', String(maxOrder + 1));
     tr.setAttribute('data-row-id', id);
     tr.className = 'review-row-new';
     tr.setAttribute('data-link-status', 'new');
@@ -133,7 +154,12 @@
     typeCell.appendChild(select);
     var button = document.createElement('button'); button.type = 'button';
     button.className = 'btn btn-sm btn-danger row-del'; button.textContent = '삭제';
-    tr.insertCell().appendChild(button); table.tBodies[0].appendChild(tr); reindex(); changed();
+    tr.insertCell().appendChild(button); table.tBodies[0].appendChild(tr);
+    var filter = document.getElementById('row-filter');
+    if (filter && filter.value !== 'all') filter.value = 'all';
+    reindex(); changed();
+    var nameInput = tr.querySelector('[data-field="name"]');
+    if (nameInput) nameInput.focus();
   });
   table.addEventListener('click', function (event) {
     if (!event.target.classList.contains('row-del')) return;
@@ -155,6 +181,11 @@
     if (acknowledgement && !acknowledgement.checked) {
       showError('처리 월과 누락·합계 경고를 확인한 뒤 확인란을 선택해 주세요.', acknowledgement);
       event.preventDefault(); return;
+    }
+    if (window.pointbookDraft && window.pointbookDraft.isPaused && window.pointbookDraft.isPaused()) {
+      event.preventDefault();
+      window.pointbookDraft.submit(submitter);
+      return;
     }
     if (!window.confirm('이 내용으로 확정할까요?')) {
       event.preventDefault(); return;

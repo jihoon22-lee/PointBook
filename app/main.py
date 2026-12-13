@@ -33,6 +33,7 @@ from app.routers import teams as teams_router
 from app.services.drafts import clean_expired, cleanup_loop
 from app.services.rate_limit import login_limiter
 from app.services.vision import shutdown_vision
+from app.services.xlsx import shutdown_xlsx
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -62,12 +63,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cleanup_task = asyncio.create_task(cleanup_loop())
         yield
     finally:
-        if cleanup_task is not None:
-            cleanup_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cleanup_task
-        shutdown_vision()
-        db_module.engine.dispose()
+        try:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
+        finally:
+            try:
+                shutdown_vision()
+            finally:
+                try:
+                    shutdown_xlsx()
+                finally:
+                    db_module.engine.dispose()
 
 
 MIB = 1024 * 1024
@@ -152,7 +160,14 @@ class RequestSizeLimitMiddleware:
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="PointBook", lifespan=lifespan, dependencies=[Depends(verify_csrf)])
+    app = FastAPI(
+        title="PointBook",
+        lifespan=lifespan,
+        dependencies=[Depends(verify_csrf)],
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     expected_revision = ScriptDirectory.from_config(db_module._alembic_config()).get_current_head()
 
     @app.get("/health", include_in_schema=False)

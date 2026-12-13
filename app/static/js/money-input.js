@@ -28,7 +28,11 @@
   document.querySelectorAll(selector).forEach(function (input) { if (isMoney(input)) format(input, false); });
   // Invalid pasted punctuation must reach server validation unchanged.
   document.addEventListener('paste', function (event) {
-    if (isMoney(event.target)) event.target.moneyInvalidPaste = !valid(event.clipboardData.getData('text'));
+    if (isMoney(event.target)) {
+      var target = event.target;
+      target.moneyInvalidPaste = !valid(event.clipboardData.getData('text'));
+      window.setTimeout(function () { target.moneyInvalidPaste = false; }, 0);
+    }
   }, true);
   document.addEventListener('input', function (event) {
     var input = event.target;
@@ -37,7 +41,11 @@
     format(input, true);
   }, true);
   document.addEventListener('compositionend', function (event) {
-    if (isMoney(event.target)) format(event.target, false);
+    var input = event.target;
+    if (!isMoney(input)) return;
+    if (input.moneyInvalidPaste) { input.moneyInvalidPaste = false; return; }
+    format(input, true);
+    input.dispatchEvent(new Event('input', {bubbles: true}));
   }, true);
   document.addEventListener('beforeinput', function (event) {
     var input = event.target;

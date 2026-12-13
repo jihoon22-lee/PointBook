@@ -2,12 +2,13 @@
 
 import asyncio
 import io
+import posixpath
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from typing import Any
 
 from defusedxml import ElementTree as SafeET
@@ -43,8 +44,27 @@ MAX_ZIP_BYTES = 10 * 1024 * 1024
 MAX_UNPACKED_BYTES = 30 * 1024 * 1024
 MAX_MEMBER_BYTES = 10 * 1024 * 1024
 MAX_PARSE_SECONDS = 8.0
-_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pointbook-xlsx")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_pool_lock = Lock()
+_pool: ThreadPoolExecutor | None = None
 _slots = BoundedSemaphore(2)
+_export_slots = BoundedSemaphore(2)
+
+
+def _get_pool() -> ThreadPoolExecutor:
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pointbook-xlsx")
+        return _pool
+
+
+def shutdown_xlsx() -> None:
+    global _pool
+    with _pool_lock:
+        if _pool is not None:
+            _pool.shutdown(wait=False, cancel_futures=True)
+            _pool = None
 
 
 @dataclass
@@ -55,7 +75,7 @@ class XlsxRequest:
 
 def text_cell(sheet: Worksheet, row: int, column: int, value: object) -> None:
     cell = sheet.cell(row, column)
-    cell.value = (
+    text = (
         ""
         if value is None
         else "".join(
@@ -63,8 +83,11 @@ def text_cell(sheet: Worksheet, row: int, column: int, value: object) -> None:
             for char in str(value)
         )
     )
+    cell.value = text
     cell.data_type = "s"
     cell.number_format = "@"
+    if text.startswith(_FORMULA_PREFIXES):
+        cell.quotePrefix = True
 
 
 def _value(sheet: Worksheet, row: int, column: int, value: object) -> None:
@@ -151,19 +174,88 @@ def _check_time(started: float) -> None:
         raise ValueError("Excel 처리 시간이 한도를 넘었습니다. 표준 양식과 행 수를 확인하세요.")
 
 
+def _read_bounded(archive: zipfile.ZipFile, item: zipfile.ZipInfo, remaining: int) -> bytes:
+    """중앙 디렉터리 file_size 위조(ZIP 폭탄)를 막기 위해 실제 해제 바이트 수를 직접 제한한다."""
+    limit = min(MAX_MEMBER_BYTES, remaining)
+    with archive.open(item, "r") as stream:
+        content = stream.read(limit + 1)
+    if len(content) > limit or len(content) != item.file_size:
+        raise ValueError("Excel 압축 항목의 크기·압축률 한도를 넘었습니다.")
+    return content
+
+
+def _resolve_worksheet_targets(rels_root: Any, names_by_lower: dict[str, str]) -> set[str]:
+    targets: set[str] = set()
+    for element in rels_root.iter():
+        if element.tag.rsplit("}", 1)[-1] != "Relationship":
+            continue
+        rel_type = element.attrib.get("Type", "").lower()
+        if not rel_type.endswith("/worksheet"):
+            continue
+        raw_target = element.attrib.get("Target", "").replace("\\", "/")
+        normalized = posixpath.normpath(
+            raw_target.lstrip("/")
+            if raw_target.startswith("/")
+            else posixpath.join("xl", raw_target)
+        )
+        lowered = normalized.lower()
+        if (
+            ".." in normalized.split("/")
+            or not lowered.startswith("xl/worksheets/")
+            or not lowered.endswith(".xml")
+            or lowered not in names_by_lower
+        ):
+            raise ValueError("표준 요청서와 안내 시트만 사용할 수 있습니다.")
+        targets.add(names_by_lower[lowered])
+    return targets
+
+
+def _validate_worksheet_xml(root: Any) -> None:
+    rows = 0
+    last_row = 0
+    last_column = 0
+    coordinates: set[str] = set()
+    for element in root.iter():
+        tag = element.tag.rsplit("}", 1)[-1]
+        if tag == "row":
+            rows += 1
+            row_number = int(element.attrib.get("r", "0"))
+            if row_number <= last_row:
+                raise ValueError("Excel 행 번호가 중복되거나 순서가 잘못되었습니다.")
+            last_row = row_number
+            last_column = 0
+            if rows > MAX_REQUEST_ROWS + 4 or row_number > MAX_REQUEST_ROWS + 4:
+                raise ValueError("Excel 행 수 한도(2000명)를 넘었습니다.")
+        elif tag == "c":
+            coordinate = element.attrib.get("r", "")
+            column, row = coordinate_from_string(coordinate or "A1")
+            if row != last_row or coordinate in coordinates:
+                raise ValueError("Excel 셀 위치가 중복되거나 행과 일치하지 않습니다.")
+            coordinates.add(coordinate)
+            column_number = column_index_from_string(column)
+            if column_number <= last_column:
+                raise ValueError("Excel 열 순서가 잘못되었습니다.")
+            last_column = column_number
+            if column_number > 10 or row > MAX_REQUEST_ROWS + 4:
+                raise ValueError("Excel 열·행이 표준 양식 범위를 벗어났습니다.")
+
+
 def _archive_check(data: bytes, started: float) -> None:
     if not data or len(data) > MAX_ZIP_BYTES or not data.startswith(b"PK\x03\x04"):
         raise ValueError("표준 .xlsx 파일(최대 10MB)을 선택해 주세요.")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         items = archive.infolist()
         names = [item.filename for item in items]
-        if len(items) > 200 or len(set(names)) != len(names):
+        names_by_lower = {name.lower(): name for name in names}
+        if len(items) > 200 or len(names_by_lower) != len(names):
             raise ValueError("Excel 압축 항목 수 또는 중복 항목이 허용 범위를 벗어났습니다.")
         if sum(item.file_size for item in items) > MAX_UNPACKED_BYTES:
             raise ValueError("Excel 압축 해제 크기가 30MB 한도를 넘었습니다.")
-        sheets = [
-            name for name in names if name.startswith("xl/worksheets/") and name.endswith(".xml")
-        ]
+        sheets = {
+            name
+            for name in names
+            if name.lower().startswith("xl/worksheets/") and name.lower().endswith(".xml")
+        }
         if not 1 <= len(sheets) <= 2:
             raise ValueError("표준 요청서와 안내 시트만 사용할 수 있습니다.")
         if any(
@@ -173,6 +265,9 @@ def _archive_check(data: bytes, started: float) -> None:
             for name in names
         ):
             raise ValueError("매크로·외부 링크·ActiveX가 포함된 파일은 입력할 수 없습니다.")
+        unpacked_total = 0
+        parsed_roots: dict[str, Any] = {}
+        resolved_sheets: set[str] | None = None
         for item in items:
             _check_time(started)
             if item.flag_bits & 1 or item.compress_type not in {
@@ -185,49 +280,28 @@ def _archive_check(data: bytes, started: float) -> None:
                 or item.file_size > max(item.compress_size, 1) * 200
             ):
                 raise ValueError("Excel 압축 항목의 크기·압축률 한도를 넘었습니다.")
-            if item.filename.endswith((".xml", ".rels")):
-                content = archive.read(item)
+            lowered = item.filename.lower()
+            if lowered.endswith((".xml", ".rels")):
+                content = _read_bounded(archive, item, MAX_UNPACKED_BYTES - unpacked_total)
+                unpacked_total += len(content)
                 root = SafeET.fromstring(content)
-                if item.filename.endswith(".rels") and any(
-                    element.attrib.get("TargetMode") == "External" for element in root.iter()
+                parsed_roots[item.filename] = root
+                if lowered.endswith(".rels") and any(
+                    element.attrib.get("TargetMode", "").lower() == "external"
+                    for element in root.iter()
                 ):
                     raise ValueError("외부 링크가 포함된 Excel은 입력할 수 없습니다.")
-                if item.filename == "[Content_Types].xml" and b"macroEnabled" in content:
+                if lowered == "[content_types].xml" and b"macroenabled" in content.lower():
                     raise ValueError("매크로 형식은 입력할 수 없습니다.")
-                if item.filename in sheets:
-                    rows = 0
-                    last_row = 0
-                    last_column = 0
-                    coordinates: set[str] = set()
-                    for element in root.iter():
-                        if element.tag.rsplit("}", 1)[-1] == "row":
-                            rows += 1
-                            row_number = int(element.attrib.get("r", "0"))
-                            if row_number <= last_row:
-                                raise ValueError(
-                                    "Excel 행 번호가 중복되거나 순서가 잘못되었습니다."
-                                )
-                            last_row = row_number
-                            last_column = 0
-                            if (
-                                rows > MAX_REQUEST_ROWS + 4
-                                or int(element.attrib.get("r", "0")) > MAX_REQUEST_ROWS + 4
-                            ):
-                                raise ValueError("Excel 행 수 한도(2000명)를 넘었습니다.")
-                        elif element.tag.rsplit("}", 1)[-1] == "c":
-                            column, row = coordinate_from_string(element.attrib.get("r", "A1"))
-                            coordinate = element.attrib.get("r", "")
-                            if row != last_row or coordinate in coordinates:
-                                raise ValueError(
-                                    "Excel 셀 위치가 중복되거나 행과 일치하지 않습니다."
-                                )
-                            coordinates.add(coordinate)
-                            column_number = column_index_from_string(column)
-                            if column_number <= last_column:
-                                raise ValueError("Excel 열 순서가 잘못되었습니다.")
-                            last_column = column_number
-                            if column_number > 10 or row > MAX_REQUEST_ROWS + 4:
-                                raise ValueError("Excel 열·행이 표준 양식 범위를 벗어났습니다.")
+                if lowered == "xl/_rels/workbook.xml.rels":
+                    resolved_sheets = _resolve_worksheet_targets(root, names_by_lower)
+        if resolved_sheets is not None:
+            if not 1 <= len(resolved_sheets) <= 2 or not resolved_sheets <= sheets:
+                raise ValueError("표준 요청서와 안내 시트만 사용할 수 있습니다.")
+            sheets = resolved_sheets
+        for sheet_name in sheets:
+            _check_time(started)
+            _validate_worksheet_xml(parsed_roots[sheet_name])
 
 
 def _raw(value: Any) -> str:
@@ -326,7 +400,7 @@ async def extract_request(data: bytes, filename: str) -> XlsxRequest:
         raise ValueError("다른 Excel 파일을 처리 중입니다. 잠시 뒤 다시 시도하세요.")
     loop = asyncio.get_running_loop()
     try:
-        worker = _pool.submit(read_request, data, filename)
+        worker = _get_pool().submit(read_request, data, filename)
     except Exception:
         _slots.release()
         raise
@@ -513,11 +587,11 @@ def report_workbook(
     team_name: str = "",
     person_id: int | None = None,
 ) -> bytes:
-    if not _slots.acquire(blocking=False):
-        raise ValueError("다른 Excel 파일을 처리 중입니다. 잠시 뒤 다시 시도하세요.")
+    if not _export_slots.acquire(blocking=False):
+        raise ValueError("다른 Excel 보고서를 생성 중입니다. 잠시 뒤 다시 시도하세요.")
     try:
         return _report_workbook(
             report, sort_by=sort_by, direction=direction, team_name=team_name, person_id=person_id
         )
     finally:
-        _slots.release()
+        _export_slots.release()

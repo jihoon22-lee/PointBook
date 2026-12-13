@@ -146,6 +146,8 @@ def export_report(
     db: Session = Depends(get_db),
 ) -> Response:
     try:
+        if len(team_name) > 100:
+            raise ValueError("팀 이름은 100자 이하여야 합니다.")
         if operation_id and (
             not re.fullmatch(r"[0-9]{1,19}", operation_id) or int(operation_id) > 2**63 - 1
         ):
