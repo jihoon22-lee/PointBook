@@ -12,9 +12,11 @@ from openpyxl import load_workbook
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import BalanceRecord, MonthlySnapshot, Person
+from app.models import BalanceAdjustment, BalanceRecord, MonthlySnapshot, Person, Team
 from app.services.balance import compute_total, create_monthly_snapshot
+from app.services.dates import validate_month
 from app.services.identifiers import normalize_point_no
+from app.services.ledger import start_write
 from app.services.sync import RequestRow
 from app.services.teams import get_or_create_team
 from app.services.validation import parse_balance, parse_money
@@ -121,43 +123,46 @@ def _build_row(columns: dict[str, int], values: list[str], number: int) -> Impor
 
 def read_rows(path: Path) -> list[ImportRow]:
     workbook = load_workbook(path, read_only=True, data_only=True)
-    sheet = workbook.active
-    if sheet is None:
-        return []
-    rows: list[ImportRow] = []
-    columns: dict[str, int] = {}
-    found_person_header = False
-    seen: dict[str, int] = {}
+    try:
+        sheet = workbook.active
+        if sheet is None:
+            return []
+        rows: list[ImportRow] = []
+        columns: dict[str, int] = {}
+        found_person_header = False
+        seen: dict[str, int] = {}
 
-    for number, cells in enumerate(sheet.iter_rows(), 1):
-        values = [
-            _cell_text(cell.value, preserve_whitespace=index == columns.get("note"))
-            for index, cell in enumerate(cells)
-        ]
-        if not any(values):
-            continue
-        if not columns:
-            columns = _find_columns(values)
-            if "name" in columns and "personal_no" in columns:
-                found_person_header = True
-                if "point_no" not in columns:
-                    raise ValueError("요청서에 포인트번호 열이 없습니다.")
-                if "amount" not in columns:
-                    raise ValueError("요청서에 금액 열이 없습니다.")
+        for number, cells in enumerate(sheet.iter_rows(), 1):
+            values = [
+                _cell_text(cell.value, preserve_whitespace=index == columns.get("note"))
+                for index, cell in enumerate(cells)
+            ]
+            if not any(values):
                 continue
-            columns = {}
-        else:
-            row = _build_row(columns, values, number)
-            if row is not None:
-                if row.point_no in seen:
-                    raise ValueError(
-                        f"{number}행: 포인트번호 {row.point_no}가 {seen[row.point_no]}행과 중복됩니다."
-                    )
-                seen[row.point_no] = number
-                rows.append(row)
-    if not found_person_header:
-        return []
-    return rows
+            if not columns:
+                columns = _find_columns(values)
+                if "name" in columns and "personal_no" in columns:
+                    found_person_header = True
+                    if "point_no" not in columns:
+                        raise ValueError("요청서에 포인트번호 열이 없습니다.")
+                    if "amount" not in columns:
+                        raise ValueError("요청서에 금액 열이 없습니다.")
+                    continue
+                columns = {}
+            else:
+                row = _build_row(columns, values, number)
+                if row is not None:
+                    if row.point_no in seen:
+                        raise ValueError(
+                            f"{number}행: 포인트번호 {row.point_no}가 {seen[row.point_no]}행과 중복됩니다."
+                        )
+                    seen[row.point_no] = number
+                    rows.append(row)
+        if not found_person_header:
+            return []
+        return rows
+    finally:
+        workbook.close()
 
 
 def import_excel(db: Session, path: Path, month: str) -> ImportResult:
@@ -165,42 +170,58 @@ def import_excel(db: Session, path: Path, month: str) -> ImportResult:
 
     전체 행을 먼저 검증하므로 오류가 있으면 아무것도 쓰지 않는다. 커밋은 스냅샷 생성이 한다.
     """
-    if db.scalar(select(MonthlySnapshot).where(MonthlySnapshot.month == month)) is not None:
-        raise ValueError(f"{month} 월은 이미 처리되었습니다.")
-    if db.scalar(select(Person).limit(1)) is not None:
-        raise ValueError("DB에 이미 인원이 존재합니다. 빈 DB에서만 이관할 수 있습니다.")
-
+    month = validate_month(month)
     imported = read_rows(path)
-    # CLI 세션은 autoflush=False다. 다시 조회하지 않고 만든 객체로 기록을 만든다.
-    created: dict[str, Person] = {}
-    for row in imported:
-        team = get_or_create_team(db, row.team) if row.team else None
-        person = Person(
-            point_no=row.point_no,
-            personal_no=row.personal_no,
-            name=row.name,
-            grade=row.grade,
-            team_id=team.id if team else None,
-            status="active" if row.amount > 0 else "inactive",
-            current_carry_balance=row.balance,
-            current_amount=row.amount,
+    start_write(db)
+    try:
+        if db.scalar(select(MonthlySnapshot).where(MonthlySnapshot.month == month)) is not None:
+            raise ValueError(f"{month} 월은 이미 처리되었습니다.")
+        if db.scalar(select(Person).limit(1)) is not None:
+            raise ValueError("DB에 이미 인원이 존재합니다. 빈 DB에서만 이관할 수 있습니다.")
+        if db.scalar(select(BalanceAdjustment).limit(1)) is not None:
+            raise ValueError("DB에 이미 잔액 관측이 존재합니다. 빈 DB에서만 이관할 수 있습니다.")
+
+        # CLI 세션은 autoflush=False다. 다시 조회하지 않고 만든 객체로 기록을 만든다.
+        teams: dict[str, Team] = {}
+        created: dict[str, Person] = {}
+        for row in imported:
+            team = None
+            if row.team:
+                team = teams.get(row.team)
+                if team is None:
+                    team = get_or_create_team(db, row.team)
+                    teams[row.team] = team
+            person = Person(
+                point_no=row.point_no,
+                personal_no=row.personal_no,
+                name=row.name,
+                grade=row.grade,
+                team_id=team.id if team else None,
+                status="active" if row.amount > 0 else "inactive",
+                current_carry_balance=row.balance,
+                current_amount=row.amount,
+            )
+            db.add(person)
+            created[row.point_no] = person
+        db.flush()
+        records = [
+            BalanceRecord(
+                person_id=created[row.point_no].id,
+                carry_balance=row.balance,
+                amount=row.amount,
+                usage=0,
+                total=compute_total(row.amount, row.balance),
+                note=row.note,
+            )
+            for row in imported
+        ]
+        if records:
+            create_monthly_snapshot(db, month, records, source="legacy_import")
+        else:
+            db.commit()
+        return ImportResult(
+            month=month, created_persons=len(created), existing_persons=0, records=len(records)
         )
-        db.add(person)
-        created[row.point_no] = person
-    db.flush()
-    records = [
-        BalanceRecord(
-            person_id=created[row.point_no].id,
-            carry_balance=row.balance,
-            amount=row.amount,
-            usage=0,
-            total=compute_total(row.amount, row.balance),
-            note=row.note,
-        )
-        for row in imported
-    ]
-    if records:
-        create_monthly_snapshot(db, month, records, source="legacy_import")
-    return ImportResult(
-        month=month, created_persons=len(created), existing_persons=0, records=len(records)
-    )
+    except Exception:
+        db.rollback()
+        raise

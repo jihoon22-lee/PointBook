@@ -10,14 +10,20 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: CHANGELOG에서 릴리스 노트 추출
+      - name: 버전 일치 확인 및 CHANGELOG에서 릴리스 노트 추출
         id: notes
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          APP_VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"\"([^\"]+)\"", pathlib.Path("app/_version.py").read_text()).group(1))')"
+          if [ "$VERSION" != "$APP_VERSION" ]; then
+            echo "::error::태그 버전(${VERSION})과 app/_version.py(${APP_VERSION})가 다릅니다."
+            exit 1
+          fi
           awk -v ver="$VERSION" '
-            /^## \[/ { in_sec = ($0 ~ "^## \\[" ver "\\]"); next }
+            /^## \[/ { in_sec = (index($0, "## [" ver "]") == 1); next }
             in_sec { print }
           ' CHANGELOG.md > release-notes.md
           if [ ! -s release-notes.md ]; then

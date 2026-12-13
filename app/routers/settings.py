@@ -10,9 +10,11 @@ from app.db import get_db
 from app.logging import get_logger
 from app.models import AdminUser
 from app.services.operations import operation_status
+from app.services.rate_limit import login_limiter
 from app.template_utils import render
 
 router = APIRouter(prefix="/settings", dependencies=[Depends(require_login)], tags=["settings"])
+MAX_PASSWORD_LENGTH = 256
 
 
 @router.get("")
@@ -38,11 +40,37 @@ def change_password(
     username = current_user(request)
     if username is None:
         return RedirectResponse("/login", status_code=303)
+    ip = request.client.host if request.client is not None else "unknown"
+    key = f"settings:{username}"
+    remaining = login_limiter.locked_for(key, ip)
+    if remaining > 0:
+        return _error(
+            request,
+            db,
+            f"비밀번호 확인 시도가 너무 많습니다. {remaining}초 후 다시 시도해 주세요.",
+            429,
+        )
     user = db.scalar(select(AdminUser).where(AdminUser.username == username))
-    if user is None or not check_password_hash(user.password_hash, current_password):
+    if (
+        user is None
+        or len(current_password) > MAX_PASSWORD_LENGTH
+        or not check_password_hash(user.password_hash, current_password)
+    ):
+        login_limiter.record_failure(key, ip)
         return _error(request, db, "현재 비밀번호가 올바르지 않습니다.", 400)
-    if len(new_password) < 8 or new_password == DEFAULT_ADMIN_PASSWORD:
-        return _error(request, db, "새 비밀번호는 8자 이상이며 기본 암호와 달라야 합니다.", 400)
+    login_limiter.reset(key, ip)
+    if (
+        len(new_password) < 8
+        or len(new_password) > MAX_PASSWORD_LENGTH
+        or not new_password.strip()
+        or new_password == DEFAULT_ADMIN_PASSWORD
+    ):
+        return _error(
+            request,
+            db,
+            "새 비밀번호는 8~256자의 공백이 아닌 문자이며 기본 암호와 달라야 합니다.",
+            400,
+        )
     if new_password != confirm_password:
         return _error(request, db, "새 비밀번호 확인이 일치하지 않습니다.", 400)
     changed_id = db.scalar(

@@ -201,13 +201,19 @@ def list_people(
     if team_id_int is not None:
         filters.append(Person.team_id == team_id_int)
     if q.strip():
-        pattern = f"%{q.strip()}%"
-        compact_point_no = re.sub(r"[\s-]+", "", q.strip())
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        compact_point_no = (
+            re.sub(r"[\s-]+", "", q.strip())
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
         filters.append(
             or_(
-                Person.name.like(pattern),
-                Person.personal_no.like(pattern),
-                Person.point_no.like(f"%{compact_point_no}%"),
+                Person.name.like(pattern, escape="\\"),
+                Person.personal_no.like(pattern, escape="\\"),
+                Person.point_no.like(f"%{compact_point_no}%", escape="\\"),
             )
         )
 

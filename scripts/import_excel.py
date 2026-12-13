@@ -21,13 +21,16 @@ def main() -> None:
     args = parser.parse_args()
 
     db_module.configure_database(db_module.default_database_url())
-    db_module.init_db()
-    with db_module.SessionLocal() as db:
-        result = import_excel(db, args.file, args.month)
-        print(
-            f"이관 완료: {result.month} 월 / 신규 인원 {result.created_persons}명, "
-            f"기존 인원 {result.existing_persons}명, 잔액 기록 {result.records}건"
-        )
+    try:
+        db_module.init_db()
+        with db_module.SessionLocal() as db:
+            result = import_excel(db, args.file, args.month)
+            print(
+                f"이관 완료: {result.month} 월 / 신규 인원 {result.created_persons}명, "
+                f"기존 인원 {result.existing_persons}명, 잔액 기록 {result.records}건"
+            )
+    finally:
+        db_module.engine.dispose()
 
 
 if __name__ == "__main__":

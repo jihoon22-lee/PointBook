@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,10 +14,10 @@ from typing import Any
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from app.models import BalanceAdjustment, BalanceRecord, MonthlySnapshot, Person, Team
+from app.models import BalanceAdjustment, BalanceRecord, LedgerState, MonthlySnapshot, Person, Team
 from app.services.history import freeze_new_records, preserve_revision
 from app.services.identifiers import is_legacy_point_no, normalize_point_no
 from app.services.teams import TEAM_COLORS
@@ -132,10 +133,10 @@ def _text(value: object) -> str:
 
 
 def _money(value: object, coordinate: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise LedgerImportError(f"{coordinate}: 금액이 비어 있거나 숫자가 아닙니다.")
-    if int(value) != value:
-        raise LedgerImportError(f"{coordinate}: 금액은 정수여야 합니다.")
+    if int(value) != value or value < 0:
+        raise LedgerImportError(f"{coordinate}: 금액은 0 이상의 정수여야 합니다.")
     return int(value)
 
 
@@ -228,7 +229,14 @@ def _parse_shared_accounts(ws: Any, person_numbers: set[str]) -> tuple[LedgerAcc
         name = _text(ws.cell(row, 88).value)  # CJ
         team_value = ws.cell(row, 89).value  # CK
         point_no = _parse_point_no(ws.cell(row, 90).value, f"CL{row}")
-        if not name or not isinstance(team_value, (int, float)) or isinstance(team_value, bool):
+        if (
+            not name
+            or not isinstance(team_value, (int, float))
+            or isinstance(team_value, bool)
+            or not math.isfinite(team_value)
+            or int(team_value) != team_value
+            or team_value < 0
+        ):
             raise LedgerImportError(f"CJ{row}: 공용 계정 정보가 올바르지 않습니다.")
         if point_no in seen:
             raise LedgerImportError(f"CL{row}: 중복 포인트번호가 있습니다.")
@@ -568,6 +576,9 @@ def apply_ledger_import(db: Session, plan: LedgerImportPlan) -> LedgerApplyResul
         freeze_new_records(db, inserted_records, source="legacy_import")
         for record in inserted_records:
             preserve_revision(db, record, None, source="legacy_import")
+        db.execute(
+            update(LedgerState).where(LedgerState.id == 1).values(version=LedgerState.version + 1)
+        )
         _validate_database_invariants(db, plan.data)
         return LedgerApplyResult(
             accounts=len(source_accounts),

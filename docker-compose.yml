@@ -8,6 +8,10 @@ services:
     image: ${POINTBOOK_IMAGE:-${COMPOSE_PROJECT_NAME:-pointbook}:${POINTBOOK_VERSION:-local}}
     init: true
     user: "${POINTBOOK_UID:-1000}:${POINTBOOK_GID:-1000}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     env_file:
       - path: ${POINTBOOK_ENV_FILE:-.env}
@@ -26,7 +30,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
       interval: 5s
       timeout: 3s
       retries: 12

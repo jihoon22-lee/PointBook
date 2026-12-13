@@ -36,12 +36,19 @@
     if (!table) return;
     var tbody = table.tBodies[0];
     var headers = table.tHead.rows[0].cells;
-    var state = { key: null, desc: false };
+    var initialKey = table.getAttribute('data-initial-sort') || '';
+    if (initialKey === 'team_name') initialKey = 'team';
+    var initialDesc = table.getAttribute('data-initial-dir') === 'desc';
+    var state = { key: initialKey || null, desc: initialDesc };
 
     function cellValue(row, key) {
       var idx = headerIndex[key];
-      var text = row.cells[idx].textContent.trim().replace(/[,\s원명]/g, '');
-      if (key === 'name' || key === 'team') return row.cells[idx].textContent.trim();
+      var cell = row.cells[idx];
+      if (key === 'name' || key === 'team') {
+        var explicit = cell.getAttribute('data-sort-value');
+        return explicit !== null ? explicit : cell.textContent.trim();
+      }
+      var text = cell.textContent.trim().replace(/[,\s원명]/g, '');
       var num = parseInt(text, 10);
       return isNaN(num) ? -Infinity : num;
     }
@@ -57,7 +64,7 @@
       button.className = 'sort-button';
       while (th.firstChild) button.appendChild(th.firstChild);
       th.appendChild(button);
-      th.setAttribute('aria-sort', 'none');
+      th.setAttribute('aria-sort', state.key === key ? (state.desc ? 'descending' : 'ascending') : 'none');
       button.addEventListener('click', function () {
         if (state.key === key) state.desc = !state.desc;
         else { state.key = key; state.desc = false; }
@@ -70,7 +77,9 @@
           var va = cellValue(a, key);
           var vb = cellValue(b, key);
           if (va === vb) return 0;
-          var r = va < vb ? -1 : 1;
+          var r = (typeof va === 'string' && typeof vb === 'string')
+            ? va.localeCompare(vb, 'ko')
+            : (va < vb ? -1 : 1);
           return state.desc ? -r : r;
         });
         rows.forEach(function (tr) { tbody.appendChild(tr); });

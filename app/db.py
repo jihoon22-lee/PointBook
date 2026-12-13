@@ -40,6 +40,7 @@ def configure_database(url: str) -> None:
         cursor = connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=15000")
         finally:
             cursor.close()
 

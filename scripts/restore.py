@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -73,7 +74,8 @@ def restore_database(backup: Path, target: Path, *, service_stopped: bool = Fals
         raise BackupError("복원 전에 대상 서비스와 다른 DB writer를 중지해야 합니다.")
     target = target.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    # 임시 파일은 교체 대상과 같은 filesystem에 둬 원자 교체를 보장한다.
+    # restore.sh 없이 CLI를 직접 호출해도 스케줄 백업과 경합하지 않게 같은 락으로 직렬화한다.
+    # (기존 DB 보존 백업은 락 밖에서 호출해 재진입 교착을 피한다.)
     with tempfile.TemporaryDirectory(prefix=".restore-", dir=target.parent) as folder:
         staged = Path(folder) / "staged.db"
         shutil.copyfile(backup, staged)
@@ -88,26 +90,28 @@ def restore_database(backup: Path, target: Path, *, service_stopped: bool = Fals
             if preserved is None:
                 raise BackupError("기존 DB 보존에 실패했습니다.")
         _fsync(staged)
-        # 정지된 DB의 WAL 내용을 위 검증 보존 사본에 포함한 뒤 sidecar를 격리한다.
-        # 임시 디렉터리 삭제가 아닌 별도 보존 디렉터리를 사용한다.
-        if target.exists():
-            with closing(sqlite3.connect(target)) as connection:
-                checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                if checkpoint[0] != 0:
-                    raise BackupError("기존 DB writer가 남아 있어 복원을 중단합니다.")
-                connection.execute("BEGIN EXCLUSIVE")
-                connection.rollback()
-        sidecars = [Path(str(target) + suffix) for suffix in ("-wal", "-shm", "-journal")]
-        if any(path.exists() for path in sidecars):
-            sidecar_dir = Path(tempfile.mkdtemp(prefix="restore-sidecars-", dir=target.parent))
-            for path in sidecars:
-                if path.exists():
-                    os.replace(path, sidecar_dir / path.name)
-        os.replace(staged, target)
-        _sync_directory(target.parent)
-        if validate_database(target) != metadata["database"]:
-            raise BackupError("교체 후 대사에 실패했습니다. 보존 사본으로 명시적 복구하세요.")
-        record_recovery_status(target, "restore", "verified")
+        with (target.parent / ("." + target.name + ".backup.lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            # 정지된 DB의 WAL 내용을 위 검증 보존 사본에 포함한 뒤 sidecar를 격리한다.
+            # 임시 디렉터리 삭제가 아닌 별도 보존 디렉터리를 사용한다.
+            if target.exists():
+                with closing(sqlite3.connect(target)) as connection:
+                    checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if checkpoint[0] != 0:
+                        raise BackupError("기존 DB writer가 남아 있어 복원을 중단합니다.")
+                    connection.execute("BEGIN EXCLUSIVE")
+                    connection.rollback()
+            sidecars = [Path(str(target) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+            if any(path.exists() for path in sidecars):
+                sidecar_dir = Path(tempfile.mkdtemp(prefix="restore-sidecars-", dir=target.parent))
+                for path in sidecars:
+                    if path.exists():
+                        os.replace(path, sidecar_dir / path.name)
+            os.replace(staged, target)
+            _sync_directory(target.parent)
+            if validate_database(target) != metadata["database"]:
+                raise BackupError("교체 후 대사에 실패했습니다. 보존 사본으로 명시적 복구하세요.")
+            record_recovery_status(target, "restore", "verified")
 
 
 def main() -> int:
