@@ -57,7 +57,7 @@ class GeminiProvider(VisionProvider):
         max_response_bytes: int = 2_000_000,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._api_key = api_key
+        self._api_key = api_key.strip()
         self._model = model
         self._timeout = timeout
         self._max_response_bytes = max_response_bytes

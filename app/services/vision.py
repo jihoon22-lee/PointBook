@@ -140,17 +140,17 @@ async def read_images(
         rows = await executor.extract(
             provider, data, filename, settings.ai_timeout_seconds, roster=roster
         )
-        initial.append((rows, began, _fell_back(provider)))
+        initial.append((rows, time.monotonic() - began, _fell_back(provider)))
     if not provider.supports_name_recheck:
         return [
             ImageRead(rows, _fallback_notice(provider, table=True) if switched else "")
-            for rows, _began, switched in initial
+            for rows, _elapsed, switched in initial
         ]
     result = []
-    for (data, filename, roster), (rows, began, switched) in zip(documents, initial, strict=True):
+    for (data, filename, roster), (rows, elapsed, switched) in zip(documents, initial, strict=True):
         table_notice = _fallback_notice(provider, table=True) if switched else ""
-        # 재확인은 각 원표의 기존 시간 예산 안에서만 수행한다.
-        remaining = settings.ai_timeout_seconds - (time.monotonic() - began)
+        # 재확인은 각 원표의 기존 시간 예산 안에서만 수행한다(다른 사진 소요 시간은 차감하지 않음).
+        remaining = settings.ai_timeout_seconds - elapsed
         if remaining <= 0:
             result.append(ImageRead(name_check_unavailable(rows), table_notice))
             continue

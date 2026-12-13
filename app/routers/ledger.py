@@ -20,8 +20,10 @@ from app.services.ledger import (
     LedgerConflict,
     LedgerPlan,
     _reason,
+    adjustment_payload,
     adjustment_plan,
     commit_plan,
+    correction_payload,
     correction_plan,
     find_replay,
     start_write,
@@ -46,6 +48,25 @@ def _fields(form: FormData) -> dict[str, str]:
     return {key: str(form.get(key, "")) for key in keys}
 
 
+def _payload(kind: str, person_id: int, values: dict[str, str]) -> dict[str, Any]:
+    if kind == "correction":
+        return correction_payload(
+            person_id=person_id,
+            month=values["month"],
+            carry=values["carry"],
+            amount=values["amount"],
+            note=values["note"],
+            reason=values["reason"],
+        )
+    return adjustment_payload(
+        person_id=person_id,
+        month=values["month"],
+        total=values["total"],
+        note=values["note"],
+        reason=values["reason"],
+    )
+
+
 def _build(db: Session, kind: str, person_id: int, values: dict[str, str]) -> LedgerPlan:
     common: dict[str, Any] = {
         "person_id": person_id,
@@ -61,7 +82,7 @@ def _build(db: Session, kind: str, person_id: int, values: dict[str, str]) -> Le
             carry=values["carry"],
             amount=values["amount"],
         )
-    return adjustment_plan(db, **common, total=values["total"])
+    return adjustment_plan(db, **common, month=values["month"], total=values["total"])
 
 
 def _person(db: Session, person_id: int) -> Person | None:
@@ -271,12 +292,12 @@ def _apply_sync(
     request: Request, db: Session, kind: str, person_id: int, values: dict[str, str]
 ) -> Response:
     try:
-        candidate = _build(db, kind, person_id, values)
-        replay = find_replay(db, values["request_key"], kind, candidate.payload)
+        payload = _payload(kind, person_id, values)
+        replay = find_replay(db, values["request_key"], kind, payload)
         if replay:
             return _applied(replay.result_url)
         start_write(db)
-        replay = find_replay(db, values["request_key"], kind, candidate.payload)
+        replay = find_replay(db, values["request_key"], kind, payload)
         if replay:
             db.rollback()
             return _applied(replay.result_url)

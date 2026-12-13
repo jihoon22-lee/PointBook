@@ -156,31 +156,35 @@ def parse_pasted_raw(text: str) -> list[RawRequestRow]:
             "이름" in headers
             and "개인번호" in headers
             and ("충전액" in headers or "금액" in headers)
-            and "포인트번호" not in headers
+            and all(
+                h
+                in {
+                    "순번",
+                    "계정 구분",
+                    "팀",
+                    "이름",
+                    "계급",
+                    "금액",
+                    "충전액",
+                    "개인번호",
+                    "포인트번호",
+                    "비고",
+                    "이월 잔액",
+                }
+                for h in headers
+            )
         ):
-            if (
-                len(set(headers)) != len(headers)
-                or ("금액" in headers and "충전액" in headers)
-                or any(
-                    h
-                    not in {
-                        "순번",
-                        "계정 구분",
-                        "팀",
-                        "이름",
-                        "계급",
-                        "금액",
-                        "충전액",
-                        "개인번호",
-                        "비고",
-                        "이월 잔액",
-                    }
-                    for h in headers
-                )
-            ):
+            if len(set(headers)) != len(headers) or ("금액" in headers and "충전액" in headers):
                 raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
             request_headers = headers
             continue
+        if (
+            "이름" in headers
+            and "개인번호" in headers
+            and ("충전액" in headers or "금액" in headers)
+            and "포인트번호" not in headers
+        ):
+            raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
         if request_headers is not None:
             if len(cols) != len(request_headers):
                 rows.append(
@@ -193,6 +197,7 @@ def parse_pasted_raw(text: str) -> list[RawRequestRow]:
                 kind = values.get("계정 구분", "").strip()
                 rows.append(
                     RawRequestRow(
+                        point_no=values.get("포인트번호", ""),
                         team=values.get("팀", ""),
                         name=values["이름"],
                         grade=values.get("계급", ""),
@@ -243,6 +248,7 @@ def parse_pasted_raw(text: str) -> list[RawRequestRow]:
         else:
             cols += [""] * (8 - len(cols))
             team, name, grade, amount, personal_no, point_no, note, account_type = cols
+            kind = account_type.strip()
             rows.append(
                 RawRequestRow(
                     point_no=point_no,
@@ -252,8 +258,8 @@ def parse_pasted_raw(text: str) -> list[RawRequestRow]:
                     grade=grade,
                     amount=amount,
                     note=note,
-                    account_type=account_type.strip() or "person",
-                    account_type_input="explicit" if account_type.strip() else "omitted",
+                    account_type=ACCOUNT_TYPE_LABELS.get(kind, kind),
+                    account_type_input="explicit" if kind else "omitted",
                     source_line=line,
                 )
             )

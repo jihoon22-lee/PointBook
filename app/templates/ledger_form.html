@@ -20,6 +20,7 @@
   <label>그 월의 이월 잔액<input type="text" inputmode="numeric" name="carry" value="{{ values.carry }}" required></label>
   <label>그 월의 충전액<input type="text" inputmode="numeric" name="amount" value="{{ values.amount }}" required></label>
   {% else %}
+  <input type="hidden" name="month" value="{{ values.month }}">
   <label>현재 확인한 총잔액<input type="text" inputmode="numeric" name="total" value="{{ values.total }}" required></label>
   {% endif %}
   <label>비고<textarea name="note" rows="1" maxlength="1000">

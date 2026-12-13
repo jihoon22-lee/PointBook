@@ -83,17 +83,18 @@ def prepare(row: RawRequestRow, person: Person) -> dict[str, dict[str, Any]]:
             "choices": {},
         }
     else:
+        expected = expected_values(state)
         incoming = original_values(row, state)
-        if any(incoming[key] != state["incoming"][key] for key in ("name", "personal_no")):
+        edited = {key for key in PROFILE_FIELDS if actual[key] != expected[key]}
+        if any(key in edited for key in ("name", "personal_no")):
             row.carry = ""
         choices = dict(state["choices"])
         if state["base"] != base:
             choices = {}
             row.carry = ""
         else:
-            for key in PROFILE_FIELDS:
-                if incoming[key] != state["incoming"][key]:
-                    choices.pop(key, None)
+            for key in edited:
+                choices.pop(key, None)
         state.update(base=base, incoming=incoming, choices=choices)
     for key, value in expected_values(state).items():
         setattr(row, key, value)

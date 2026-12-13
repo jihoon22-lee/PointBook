@@ -182,6 +182,45 @@ def _record_at(db: Session, person_id: int, month: str) -> BalanceRecord | None:
     )
 
 
+def correction_payload(
+    *,
+    person_id: int,
+    month: str,
+    carry: str,
+    amount: str,
+    note: str,
+    reason: str,
+) -> dict[str, Any]:
+    """DB 조회 없이 재전송 대조에 쓰는 정규화 정정 입력."""
+    return {
+        "person_id": person_id,
+        "month": validate_month(month),
+        "carry_balance": parse_balance(carry),
+        "amount": parse_money(amount),
+        "note": _note(note),
+        "reason": _reason(reason),
+    }
+
+
+def adjustment_payload(
+    *,
+    person_id: int,
+    month: str,
+    total: str,
+    note: str,
+    reason: str,
+) -> dict[str, Any]:
+    """DB 조회 없이 재전송 대조에 쓰는 정규화 현재 보정 입력."""
+    resolved_month = validate_month(month) if month.strip() else current_month()
+    return {
+        "person_id": person_id,
+        "month": resolved_month,
+        "total": parse_balance(total, label="현재 확인 잔액"),
+        "note": _note(note),
+        "reason": _reason(reason),
+    }
+
+
 def correction_plan(
     db: Session,
     *,
@@ -194,15 +233,10 @@ def correction_plan(
     request_key: str,
 ) -> LedgerPlan:
     validate_request_key(request_key)
-    month = validate_month(month)
-    payload: dict[str, Any] = {
-        "person_id": person_id,
-        "month": month,
-        "carry_balance": parse_balance(carry),
-        "amount": parse_money(amount),
-        "note": _note(note),
-        "reason": _reason(reason),
-    }
+    payload = correction_payload(
+        person_id=person_id, month=month, carry=carry, amount=amount, note=note, reason=reason
+    )
+    month = payload["month"]
     person = _person(db, person_id)
     record = _record_at(db, person_id, month)
     if record is None:
@@ -313,22 +347,25 @@ def adjustment_plan(
     note: str,
     reason: str,
     request_key: str,
+    month: str = "",
 ) -> LedgerPlan:
     validate_request_key(request_key)
     person = _person(db, person_id)
-    month = current_month()
+    now_month = current_month()
+    if month.strip():
+        resolved = validate_month(month)
+        if resolved != now_month:
+            raise LedgerConflict("관측 월이 변경되었습니다. 다시 검토하세요.")
+    else:
+        resolved = now_month
     latest = latest_observations(db, person_ids=[person_id]).get(person_id)
-    if latest and latest.month > month:
+    if latest and latest.month > resolved:
         raise ValueError(
             "미래 월 기록이 있어 현재 잔액을 보정할 수 없습니다. 대상 월을 먼저 정정하세요."
         )
-    payload: dict[str, Any] = {
-        "person_id": person_id,
-        "month": month,
-        "total": parse_balance(total, label="현재 확인 잔액"),
-        "note": _note(note),
-        "reason": _reason(reason),
-    }
+    payload = adjustment_payload(
+        person_id=person_id, month=resolved, total=total, note=note, reason=reason
+    )
     return sign_plan(
         LedgerPlan(
             kind="adjustment",
@@ -339,7 +376,7 @@ def adjustment_plan(
                 {
                     "before": _current(person),
                     "after": {
-                        "month": month,
+                        "month": resolved,
                         "total": payload["total"],
                         "profile": profile_for_person(person),
                         "note": payload["note"],
