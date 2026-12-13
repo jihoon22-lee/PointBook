@@ -301,8 +301,14 @@ def _save_draft(
                 owner_id=owner_id,
                 request_key=request_key,
                 version=1,
+                month=payload["month"],
                 status="active",
+                payload_json=encoded,
+                review_state="incomplete",
+                base_version=0,
                 result_url="",
+                updated_at=utcnow(),
+                expires_at=utcnow(),
             )
             db.add(draft)
         _carries, errors = (
