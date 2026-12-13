@@ -103,6 +103,8 @@ class _PayloadTooLarge(Exception):
 def _too_large_response(scope: Scope, limit: int) -> Response:
     """브라우저 폼에는 스크립트 없는 안내 화면, 스크립트 요청에는 JSON 오류를 준다."""
     headers = {"Cache-Control": "no-store", **SECURITY_HEADERS}
+    if get_settings().cookie_secure:
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     accept = next(
         (value.decode("latin-1") for key, value in scope["headers"] if key == b"accept"), ""
     )
@@ -145,28 +147,33 @@ class RequestSizeLimitMiddleware:
 
     async def _stream_bounded(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
         size = 0
+        exceeded = False
         response_started = False
 
         async def bounded_receive() -> Message:
-            nonlocal size
+            nonlocal size, exceeded
             message = await receive()
             if message["type"] == "http.request":
                 size += len(message.get("body", b""))
                 if size > limit:
+                    exceeded = True
                     raise _PayloadTooLarge
             return message
 
         async def tracked_send(message: Message) -> None:
             nonlocal response_started
+            if exceeded:
+                return
             if message["type"] == "http.response.start":
                 response_started = True
             await send(message)
 
         try:
             await self.app(scope, bounded_receive, tracked_send)
-        except _PayloadTooLarge:
-            if not response_started:
-                await _too_large_response(scope, limit)(scope, receive, send)
+        except* _PayloadTooLarge:
+            exceeded = True
+        if exceeded and not response_started:
+            await _too_large_response(scope, limit)(scope, receive, send)
 
     async def _buffer_chunked(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
         # Content-Length 없는 chunked 요청은 단일 bytearray로 한도만 확인해 CSRF 전 413을 보장한다.
@@ -203,13 +210,15 @@ class RequestSizeLimitMiddleware:
         )
         if content_length is not None:
             try:
-                if int(content_length.decode("ascii").strip()) > limit:
-                    await _too_large_response(scope, limit)(scope, receive, send)
-                    return
+                declared = int(content_length.decode("ascii").strip())
             except ValueError:
-                pass
-            await self._stream_bounded(scope, receive, send, limit)
-            return
+                declared = -1
+            if declared > limit:
+                await _too_large_response(scope, limit)(scope, receive, send)
+                return
+            if declared >= 0:
+                await self._stream_bounded(scope, receive, send, limit)
+                return
         await self._buffer_chunked(scope, receive, send, limit)
 
 

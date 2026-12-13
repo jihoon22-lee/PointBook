@@ -153,3 +153,60 @@ def test_compose_common_rejects_root_uid():
     )
     assert result.returncode != 0
     assert "UID/GID 0" in result.stderr
+
+
+def test_streaming_size_limit_handles_forged_and_malformed_content_length(client):
+    import asyncio
+
+    asgi_app = main_module.create_app()
+
+    async def call_asgi(headers: list[tuple[bytes, bytes]], chunks: list[bytes]) -> int:
+        status = 0
+        idx = 0
+
+        async def receive():
+            nonlocal idx
+            if idx < len(chunks):
+                body = chunks[idx]
+                idx += 1
+                return {"type": "http.request", "body": body, "more_body": idx < len(chunks)}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/login",
+            "raw_path": b"/login",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        await asgi_app(scope, receive, send)
+        return status
+
+    # 위조된 작은 Content-Length로 64KB 초과 스트림 전송 시 BaseHTTPMiddleware ExceptionGroup을 잡아 413 반환
+    forged_status = asyncio.run(
+        call_asgi(
+            [(b"content-length", b"10"), (b"content-type", b"application/x-www-form-urlencoded")],
+            [b"a=" + b"x" * (40 * 1024), b"y" * (40 * 1024)],
+        )
+    )
+    assert forged_status == 413
+
+    # 비정수 Content-Length도 413으로 차단
+    malformed_status = asyncio.run(
+        call_asgi(
+            [(b"content-length", b"abc"), (b"content-type", b"application/x-www-form-urlencoded")],
+            [b"a=" + b"x" * (70 * 1024)],
+        )
+    )
+    assert malformed_status == 413
