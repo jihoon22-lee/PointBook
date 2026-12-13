@@ -1,4 +1,6 @@
 import re
+import shutil
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +12,27 @@ from app.config import Settings, get_settings
 from app.main import app
 from app.models import AdminUser
 from app.services.rate_limit import login_limiter
+
+
+@pytest.fixture(scope="session")
+def _migrated_template_db(tmp_path_factory) -> Path:
+    """Alembic 5단계와 초기 관리자 생성을 세션당 1회만 수행하고 테스트마다 파일 복사한다."""
+    template_path = tmp_path_factory.mktemp("pointbook-template") / "template.db"
+    db_module.configure_database(f"sqlite:///{template_path}")
+    db_module.run_migrations()
+    settings = Settings(_env_file=None)
+    with Session(db_module.engine) as db:
+        db.add(
+            AdminUser(
+                username=settings.admin_username,
+                password_hash=generate_password_hash(
+                    settings.admin_password, method="pbkdf2:sha256:1000"
+                ),
+            )
+        )
+        db.commit()
+    db_module.engine.dispose()
+    return template_path
 
 
 @pytest.fixture(autouse=True)
@@ -31,19 +54,10 @@ def _reset_rate_limiter():
 
 
 @pytest.fixture()
-def client(tmp_path):
+def client(tmp_path, _migrated_template_db):
     db_path = tmp_path / "test.db"
+    shutil.copyfile(_migrated_template_db, db_path)
     db_module.configure_database(f"sqlite:///{db_path}")
-    db_module.run_migrations()
-    settings = get_settings()
-    with Session(db_module.engine) as db:
-        db.add(
-            AdminUser(
-                username=settings.admin_username,
-                password_hash=generate_password_hash(settings.admin_password),
-            )
-        )
-        db.commit()
     with TestClient(app) as c:
         # Existing business tests submit valid browser requests. Security tests can
         # use raw_request explicitly to exercise absent/invalid tokens.
