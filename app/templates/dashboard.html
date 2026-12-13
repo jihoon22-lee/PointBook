@@ -77,7 +77,7 @@
 {% endif %}
 {% if has_data %}
 <div class="card"><h2>계정별 통계 ({{ selected }}) <span class="muted">(컬럼 클릭 정렬)</span></h2>
-  <div class="table-wrap"><table id="person-stats" data-initial-sort="{{ sort_by }}" data-initial-dir="{{ direction }}">
+  <div class="table-wrap"><table id="person-stats">
     <thead><tr><th data-sort="name">이름</th><th>포인트번호</th><th>개인번호</th><th data-sort="team">팀</th><th>계급</th><th data-sort="carry">월간 이월 잔액</th><th data-sort="amount">월간 충전</th><th data-sort="usage">월간 순사용</th><th data-sort="total">확인된 잔액</th><th>잔액 기준 월</th><th>비고</th></tr></thead>
     <tbody>{% for p in persons %}<tr>
       <td data-sort-value="{{ p.name }}"><a href="/people/{{ p.person_id }}">{{ p.name }}</a>{% if p.status == 'inactive' %} <span class="badge badge-inactive">비재직</span>{% endif %}{% if p.account_type == 'shared' %} <span class="badge">공용</span>{% endif %}</td>

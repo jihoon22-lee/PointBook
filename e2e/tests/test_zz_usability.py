@@ -1,6 +1,6 @@
 """합성 장부로 고정 제목·참고 잔액·입력 편의와 확정 안내를 검증한다."""
 
-from conftest import login
+from conftest import login, wait_until
 from test_z_review_choices import confirm_seed, upload
 
 
@@ -45,7 +45,10 @@ def test_money_headers_references_and_confirmation_feedback(page):
                 "input => input.scrollIntoView({block: 'center'})"
             )
             page.locator("#rows").evaluate("table => table.closest('.table-wrap').scrollLeft = 190")
-            page.wait_for_function("!document.getElementById('review-floating-header').hidden")
+            wait_until(
+                page,
+                "() => !document.getElementById('review-floating-header').hidden",
+            )
             page.wait_for_timeout(50)
             positions = page.evaluate("""() => {
               const live = document.querySelector('#rows th.money-carry').getBoundingClientRect();
@@ -97,15 +100,17 @@ def test_money_headers_references_and_confirmation_feedback(page):
         ),
     )
     page.fill('[name="carry_0"]', "999")
-    page.wait_for_function(
-        "document.getElementById('confirm-message').textContent.includes('다른 기기')"
+    wait_until(
+        page,
+        "() => document.getElementById('confirm-message').textContent.includes('다른 기기')",
     )
     assert page.locator("#confirm-feedback").is_visible()
     assert page.locator('[name="carry_0"]').input_value() == "999"
     page.unroute("**/drafts/save")
     page.click("#draft-save")
-    page.wait_for_function(
-        "document.getElementById('draft-status').textContent.includes('저장 완료')"
+    wait_until(
+        page,
+        "() => document.getElementById('draft-status').textContent.includes('저장 완료')",
     )
     assert page.locator("#confirm-feedback").is_hidden()
 
@@ -123,8 +128,9 @@ def test_team_color_autosave_and_mobile_totals(page):
     color.evaluate(
         "input => { input.value = '#123456'; input.dispatchEvent(new Event('change', {bubbles:true})); }"
     )
-    page.wait_for_function(
-        "Array.from(document.querySelectorAll('.team-color-status')).some(node => node.textContent === '저장됨')"
+    wait_until(
+        page,
+        "() => Array.from(document.querySelectorAll('.team-color-status')).some(node => node.textContent === '저장됨')",
     )
     assert color.input_value() == "#123456"
     page.reload()

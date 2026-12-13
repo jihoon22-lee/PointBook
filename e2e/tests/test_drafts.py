@@ -1,6 +1,6 @@
 """구버전 Chromium의 초안 자동 저장·충돌·집중 입력·재로그인 흐름."""
 
-from conftest import BASE_URL, login
+from conftest import BASE_URL, login, wait_until
 
 
 def open_draft(page, month="2080-02"):
@@ -16,8 +16,9 @@ def open_draft(page, month="2080-02"):
 
 
 def saved(page):
-    page.wait_for_function(
-        "document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0"
+    wait_until(
+        page,
+        "() => document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0",
     )
 
 

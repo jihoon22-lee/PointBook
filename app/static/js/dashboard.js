@@ -36,10 +36,7 @@
     if (!table) return;
     var tbody = table.tBodies[0];
     var headers = table.tHead.rows[0].cells;
-    var initialKey = table.getAttribute('data-initial-sort') || '';
-    if (initialKey === 'team_name') initialKey = 'team';
-    var initialDesc = table.getAttribute('data-initial-dir') === 'desc';
-    var state = { key: initialKey || null, desc: initialDesc };
+    var state = { key: null, desc: false };
 
     function cellValue(row, key) {
       var idx = headerIndex[key];
@@ -64,7 +61,7 @@
       button.className = 'sort-button';
       while (th.firstChild) button.appendChild(th.firstChild);
       th.appendChild(button);
-      th.setAttribute('aria-sort', state.key === key ? (state.desc ? 'descending' : 'ascending') : 'none');
+      th.setAttribute('aria-sort', 'none');
       button.addEventListener('click', function () {
         if (state.key === key) state.desc = !state.desc;
         else { state.key = key; state.desc = false; }

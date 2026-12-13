@@ -1,6 +1,6 @@
 """검수 표의 화면 폭·입력 가독성·인원 정보 선택과 작업 위치 보존 회귀."""
 
-from conftest import BASE_URL, choose_incoming_profiles, login
+from conftest import BASE_URL, choose_incoming_profiles, login, wait_until
 
 
 def upload(page, month, pasted):
@@ -34,7 +34,11 @@ def view_position(page, row_id):
 
 
 def assert_position(page, row_id, before, field):
-    page.wait_for_function("document.activeElement.getAttribute('data-field') === '" + field + "'")
+    wait_until(
+        page,
+        "f => document.activeElement.getAttribute('data-field') === f",
+        arg=field,
+    )
     after = view_position(page, row_id)
     assert abs(after["top"] - before["top"]) < 3, (before, after)
     assert abs(after["left"] - before["left"]) < 3, (before, after)
@@ -217,7 +221,7 @@ def test_link_states_profile_choices_and_lower_row_position(page):
     new_row.locator('[data-field="point_no"]').fill("00008700")
     with page.expect_response(lambda response: response.url.endswith("/monthly/review")):
         page.click('button[formaction="/monthly/review"]')
-    page.wait_for_function("document.getElementById('review-token').value !== ''")
+    wait_until(page, "() => document.getElementById('review-token').value !== ''")
     assert new_row.locator(".link-state-new").count() == 1
     assert new_row.locator('[data-field="point_no"]').input_value() == "00008700"
     assert page.locator(".confirm-monthly").is_enabled()
@@ -249,7 +253,7 @@ def test_formatted_point_and_explicit_account_type_choices(page):
     page.wait_for_selector('button[value$=":team:incoming"][aria-pressed="true"]')
     with page.expect_response(lambda response: response.url.endswith("/monthly/choose")):
         page.locator('button[value$=":account_type:current"]').click()
-    page.wait_for_function("document.getElementById('review-token').value !== ''")
+    wait_until(page, "() => document.getElementById('review-token').value !== ''")
     assert page.input_value('[name="account_type_1"]') == "shared"
     page.reload()
     page.wait_for_selector("#review-form")
