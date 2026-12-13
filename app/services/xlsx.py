@@ -126,7 +126,8 @@ def request_template(month: str, version: str = FORM_VERSION) -> bytes:
     width = len(headers)
     workbook = Workbook()
     sheet = workbook.active
-    assert sheet is not None
+    if sheet is None:
+        raise RuntimeError("Excel 워크시트를 생성하지 못했습니다.")
     sheet.title = "요청서"
     for row, key, value in [
         (1, FORM_MARKER, version),
@@ -240,6 +241,38 @@ def _validate_worksheet_xml(root: Any) -> None:
                 raise ValueError("Excel 열·행이 표준 양식 범위를 벗어났습니다.")
 
 
+def _check_archive_item(
+    archive: zipfile.ZipFile,
+    item: zipfile.ZipInfo,
+    unpacked_total: int,
+    names_by_lower: dict[str, str],
+) -> tuple[int, Any | None, set[str] | None]:
+    if item.flag_bits & 1 or item.compress_type not in {
+        zipfile.ZIP_STORED,
+        zipfile.ZIP_DEFLATED,
+    }:
+        raise ValueError("암호화 또는 지원하지 않는 압축 형식입니다.")
+    if item.file_size > MAX_MEMBER_BYTES or item.file_size > max(item.compress_size, 1) * 200:
+        raise ValueError("Excel 압축 항목의 크기·압축률 한도를 넘었습니다.")
+    lowered = item.filename.lower()
+    if not lowered.endswith((".xml", ".rels")):
+        return unpacked_total, None, None
+    content = _read_bounded(archive, item, MAX_UNPACKED_BYTES - unpacked_total)
+    root = SafeET.fromstring(content)
+    if lowered.endswith(".rels") and any(
+        element.attrib.get("TargetMode", "").lower() == "external" for element in root.iter()
+    ):
+        raise ValueError("외부 링크가 포함된 Excel은 입력할 수 없습니다.")
+    if lowered == "[content_types].xml" and b"macroenabled" in content.lower():
+        raise ValueError("매크로 형식은 입력할 수 없습니다.")
+    resolved = (
+        _resolve_worksheet_targets(root, names_by_lower)
+        if lowered == "xl/_rels/workbook.xml.rels"
+        else None
+    )
+    return unpacked_total + len(content), root, resolved
+
+
 def _archive_check(data: bytes, started: float) -> None:
     if not data or len(data) > MAX_ZIP_BYTES or not data.startswith(b"PK\x03\x04"):
         raise ValueError("표준 .xlsx 파일(최대 10MB)을 선택해 주세요.")
@@ -270,31 +303,13 @@ def _archive_check(data: bytes, started: float) -> None:
         resolved_sheets: set[str] | None = None
         for item in items:
             _check_time(started)
-            if item.flag_bits & 1 or item.compress_type not in {
-                zipfile.ZIP_STORED,
-                zipfile.ZIP_DEFLATED,
-            }:
-                raise ValueError("암호화 또는 지원하지 않는 압축 형식입니다.")
-            if (
-                item.file_size > MAX_MEMBER_BYTES
-                or item.file_size > max(item.compress_size, 1) * 200
-            ):
-                raise ValueError("Excel 압축 항목의 크기·압축률 한도를 넘었습니다.")
-            lowered = item.filename.lower()
-            if lowered.endswith((".xml", ".rels")):
-                content = _read_bounded(archive, item, MAX_UNPACKED_BYTES - unpacked_total)
-                unpacked_total += len(content)
-                root = SafeET.fromstring(content)
+            unpacked_total, root, resolved = _check_archive_item(
+                archive, item, unpacked_total, names_by_lower
+            )
+            if root is not None:
                 parsed_roots[item.filename] = root
-                if lowered.endswith(".rels") and any(
-                    element.attrib.get("TargetMode", "").lower() == "external"
-                    for element in root.iter()
-                ):
-                    raise ValueError("외부 링크가 포함된 Excel은 입력할 수 없습니다.")
-                if lowered == "[content_types].xml" and b"macroenabled" in content.lower():
-                    raise ValueError("매크로 형식은 입력할 수 없습니다.")
-                if lowered == "xl/_rels/workbook.xml.rels":
-                    resolved_sheets = _resolve_worksheet_targets(root, names_by_lower)
+            if resolved is not None:
+                resolved_sheets = resolved
         if resolved_sheets is not None:
             if not 1 <= len(resolved_sheets) <= 2 or not resolved_sheets <= sheets:
                 raise ValueError("표준 요청서와 안내 시트만 사용할 수 있습니다.")
@@ -310,6 +325,39 @@ def _raw(value: Any) -> str:
     if type(value) is float and value.is_integer():
         return str(int(value))
     return str(value)
+
+
+def _parse_request_row(
+    cells: tuple[Any, ...], number: int, version: str, width: int
+) -> RawRequestRow:
+    values = [_raw(cell.value) for cell in cells]
+    issues = [
+        f"요청서!{cell.coordinate}: 수식 셀을 실제 값으로 바꾸어 입력하세요."
+        for cell in cells
+        if cell.data_type == "f"
+    ]
+    for index in (6, 7) if version == "1" else (6,):
+        if cells[index].value is not None and cells[index].data_type != "s":
+            issues.append(
+                f"요청서!{cells[index].coordinate}: 번호가 문자열이 아닙니다. 선행 0을 추정하지 않았으므로 원본 번호를 확인하세요."
+            )
+    account_type = ACCOUNT_TYPE_LABELS.get(values[1].strip(), values[1])
+    return RawRequestRow(
+        account_type=account_type,
+        team=values[2],
+        name=values[3],
+        grade=values[4],
+        amount=values[5],
+        personal_no=values[6],
+        point_no=values[7] if version == "1" else "",
+        note=values[width - 2],
+        carry=values[width - 1],
+        source_line=f"요청서!{number}행 · "
+        + " · ".join(
+            f"{get_column_letter(index)}{number}={value}" for index, value in enumerate(values, 1)
+        ),
+        source_issue=" ".join(issues),
+    )
 
 
 def read_request(data: bytes, filename: str) -> XlsxRequest:
@@ -347,38 +395,7 @@ def read_request(data: bytes, filename: str) -> XlsxRequest:
             _check_time(started)
             if all(cell.value is None or cell.value == "" for cell in cells):
                 continue
-            values = [_raw(cell.value) for cell in cells]
-            issues = []
-            for cell in cells:
-                if cell.data_type == "f":
-                    issues.append(
-                        f"요청서!{cell.coordinate}: 수식 셀을 실제 값으로 바꾸어 입력하세요."
-                    )
-            for index in (6, 7) if version == "1" else (6,):
-                if cells[index].value is not None and cells[index].data_type != "s":
-                    issues.append(
-                        f"요청서!{cells[index].coordinate}: 번호가 문자열이 아닙니다. 선행 0을 추정하지 않았으므로 원본 번호를 확인하세요."
-                    )
-            account_type = ACCOUNT_TYPE_LABELS.get(values[1].strip(), values[1])
-            result.append(
-                RawRequestRow(
-                    account_type=account_type,
-                    team=values[2],
-                    name=values[3],
-                    grade=values[4],
-                    amount=values[5],
-                    personal_no=values[6],
-                    point_no=values[7] if version == "1" else "",
-                    note=values[width - 2],
-                    carry=values[width - 1],
-                    source_line=f"요청서!{number}행 · "
-                    + " · ".join(
-                        f"{get_column_letter(index)}{number}={value}"
-                        for index, value in enumerate(values, 1)
-                    ),
-                    source_issue=" ".join(issues),
-                )
-            )
+            result.append(_parse_request_row(cells, number, version, width))
         if not result:
             raise ValueError("요청서에 입력한 인원이 없습니다.")
         return XlsxRequest(month, result)
@@ -426,7 +443,8 @@ def _report_workbook(
     started = time.monotonic()
     workbook = Workbook()
     summary = workbook.active
-    assert summary is not None
+    if summary is None:
+        raise RuntimeError("Excel 보고서 시트를 생성하지 못했습니다.")
     summary.title = "요약"
     summary_values = [
         ("PointBook 월간 보고서", __version__),

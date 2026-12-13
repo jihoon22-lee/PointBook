@@ -141,6 +141,110 @@ def _records(text: str) -> Iterator[tuple[str, list[str], str]]:
         yield raw.rstrip("\r\n").replace("\r\n", "\n").replace("\r", "\n"), cols, issue
 
 
+_REQUEST_HEADER_NAMES = frozenset(
+    {
+        "순번",
+        "계정 구분",
+        "팀",
+        "이름",
+        "계급",
+        "금액",
+        "충전액",
+        "개인번호",
+        "포인트번호",
+        "비고",
+        "이월 잔액",
+    }
+)
+
+
+def _match_request_headers(headers: list[str]) -> list[str] | None:
+    has_required = (
+        "이름" in headers and "개인번호" in headers and ("충전액" in headers or "금액" in headers)
+    )
+    if not has_required:
+        return None
+    if all(h in _REQUEST_HEADER_NAMES for h in headers):
+        if len(set(headers)) != len(headers) or ("금액" in headers and "충전액" in headers):
+            raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
+        return headers
+    if "포인트번호" not in headers:
+        raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
+    return None
+
+
+def _row_from_headers(request_headers: list[str], cols: list[str], line: str) -> RawRequestRow:
+    if len(cols) != len(request_headers):
+        return RawRequestRow(
+            source_line=line, source_issue="열 수가 제목과 다릅니다. 원문을 확인하세요."
+        )
+    values = dict(zip(request_headers, cols, strict=True))
+    kind = values.get("계정 구분", "").strip()
+    return RawRequestRow(
+        point_no=values.get("포인트번호", ""),
+        team=values.get("팀", ""),
+        name=values["이름"],
+        grade=values.get("계급", ""),
+        amount=values.get("충전액", values.get("금액", "")),
+        personal_no=values["개인번호"],
+        note=values.get("비고", ""),
+        carry=values.get("이월 잔액", ""),
+        account_type=ACCOUNT_TYPE_LABELS.get(kind, kind),
+        account_type_input="explicit" if kind else "omitted",
+        source_line=line,
+    )
+
+
+def _detect_sequence(cols: list[str], has_sequence: bool | None) -> tuple[bool, bool]:
+    sequence = has_sequence is True
+    ambiguous = False
+    if (
+        has_sequence is None
+        and len(cols) >= 7
+        and cols[0].strip().isascii()
+        and cols[0].strip().isdigit()
+    ):
+        candidates = []
+        for candidate in (cols[5], cols[6]):
+            try:
+                normalize_point_no(candidate)
+                candidates.append(True)
+            except ValueError:
+                candidates.append(False)
+        if candidates == [False, True]:
+            sequence = True
+        elif candidates != [True, False]:
+            ambiguous = True
+    return sequence, ambiguous
+
+
+def _row_from_positional(cols: list[str], line: str, has_sequence: bool | None) -> RawRequestRow:
+    # 순번은 내용 열과 구분한다. 빈 마지막 비고를 제거해 다른 열로 밀지 않는다.
+    sequence, ambiguous = _detect_sequence(cols, has_sequence)
+    if sequence:
+        cols = cols[1:]
+    if len(cols) > 8 or ambiguous:
+        return RawRequestRow(
+            source_line=line,
+            source_issue="순번·팀·열 구분을 확인할 수 없습니다. 헤더를 포함해 붙여넣거나 원문을 보고 행을 수정하세요.",
+        )
+    padded = cols + [""] * (8 - len(cols))
+    team, name, grade, amount, personal_no, point_no, note, account_type = padded
+    kind = account_type.strip()
+    return RawRequestRow(
+        point_no=point_no,
+        personal_no=personal_no,
+        name=name,
+        team=team,
+        grade=grade,
+        amount=amount,
+        note=note,
+        account_type=ACCOUNT_TYPE_LABELS.get(kind, kind),
+        account_type_input="explicit" if kind else "omitted",
+        source_line=line,
+    )
+
+
 def parse_pasted_raw(text: str) -> list[RawRequestRow]:
     rows: list[RawRequestRow] = []
     has_sequence: bool | None = None
@@ -148,121 +252,19 @@ def parse_pasted_raw(text: str) -> list[RawRequestRow]:
     for line, cols, issue in _records(text):
         if issue:
             rows.append(RawRequestRow(source_line=line, source_issue=issue))
-            if len(rows) > MAX_REQUEST_ROWS:
-                raise ValueError(f"요청서는 최대 {MAX_REQUEST_ROWS}행까지 처리할 수 있습니다.")
-            continue
-        headers = [c.strip() for c in cols]
-        if (
-            "이름" in headers
-            and "개인번호" in headers
-            and ("충전액" in headers or "금액" in headers)
-            and all(
-                h
-                in {
-                    "순번",
-                    "계정 구분",
-                    "팀",
-                    "이름",
-                    "계급",
-                    "금액",
-                    "충전액",
-                    "개인번호",
-                    "포인트번호",
-                    "비고",
-                    "이월 잔액",
-                }
-                for h in headers
-            )
-        ):
-            if len(set(headers)) != len(headers) or ("금액" in headers and "충전액" in headers):
-                raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
-            request_headers = headers
-            continue
-        if (
-            "이름" in headers
-            and "개인번호" in headers
-            and ("충전액" in headers or "금액" in headers)
-            and "포인트번호" not in headers
-        ):
-            raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
-        if request_headers is not None:
-            if len(cols) != len(request_headers):
-                rows.append(
-                    RawRequestRow(
-                        source_line=line, source_issue="열 수가 제목과 다릅니다. 원문을 확인하세요."
-                    )
-                )
-            else:
-                values = dict(zip(request_headers, cols, strict=True))
-                kind = values.get("계정 구분", "").strip()
-                rows.append(
-                    RawRequestRow(
-                        point_no=values.get("포인트번호", ""),
-                        team=values.get("팀", ""),
-                        name=values["이름"],
-                        grade=values.get("계급", ""),
-                        amount=values.get("충전액", values.get("금액", "")),
-                        personal_no=values["개인번호"],
-                        note=values.get("비고", ""),
-                        carry=values.get("이월 잔액", ""),
-                        account_type=ACCOUNT_TYPE_LABELS.get(kind, kind),
-                        account_type_input="explicit" if kind else "omitted",
-                        source_line=line,
-                    )
-                )
-            if len(rows) > MAX_REQUEST_ROWS:
-                raise ValueError(f"요청서는 최대 {MAX_REQUEST_ROWS}행까지 처리할 수 있습니다.")
-            continue
-        if "포인트번호" in [c.strip() for c in cols] and "이름" in [c.strip() for c in cols]:
-            has_sequence = cols[0].strip() == "순번"
-            continue
-        # 순번은 내용 열과 구분한다. 빈 마지막 비고를 제거해 다른 열로 밀지 않는다.
-        sequence = has_sequence is True
-        ambiguous = False
-        if (
-            has_sequence is None
-            and len(cols) >= 7
-            and cols[0].strip().isascii()
-            and cols[0].strip().isdigit()
-        ):
-            candidates = []
-            for candidate in (cols[5], cols[6]):
-                try:
-                    normalize_point_no(candidate)
-                    candidates.append(True)
-                except ValueError:
-                    candidates.append(False)
-            if candidates == [False, True]:
-                sequence = True
-            elif candidates != [True, False]:
-                ambiguous = True
-        if sequence:
-            cols = cols[1:]
-        if len(cols) > 8 or ambiguous:
-            rows.append(
-                RawRequestRow(
-                    source_line=line,
-                    source_issue="순번·팀·열 구분을 확인할 수 없습니다. 헤더를 포함해 붙여넣거나 원문을 보고 행을 수정하세요.",
-                )
-            )
         else:
-            cols += [""] * (8 - len(cols))
-            team, name, grade, amount, personal_no, point_no, note, account_type = cols
-            kind = account_type.strip()
-            rows.append(
-                RawRequestRow(
-                    point_no=point_no,
-                    personal_no=personal_no,
-                    name=name,
-                    team=team,
-                    grade=grade,
-                    amount=amount,
-                    note=note,
-                    account_type=ACCOUNT_TYPE_LABELS.get(kind, kind),
-                    account_type_input="explicit" if kind else "omitted",
-                    source_line=line,
-                )
-            )
+            headers = [c.strip() for c in cols]
+            matched = _match_request_headers(headers)
+            if matched is not None:
+                request_headers = matched
+                continue
+            if request_headers is not None:
+                rows.append(_row_from_headers(request_headers, cols, line))
+            elif "포인트번호" in headers and "이름" in headers:
+                has_sequence = headers[0] == "순번"
+                continue
+            else:
+                rows.append(_row_from_positional(cols, line, has_sequence))
         if len(rows) > MAX_REQUEST_ROWS:
             raise ValueError(f"요청서는 최대 {MAX_REQUEST_ROWS}행까지 처리할 수 있습니다.")
     return rows

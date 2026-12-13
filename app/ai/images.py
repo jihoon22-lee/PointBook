@@ -17,6 +17,51 @@ MIME_BY_EXT = {
 }
 
 
+def _parse_sof_components(data: bytes, position: int, length: int, end: int) -> set[int] | None:
+    if length < 11:
+        return None
+    count = data[position + 7]
+    height = int.from_bytes(data[position + 3 : position + 5], "big")
+    width = int.from_bytes(data[position + 5 : position + 7], "big")
+    if not width or not height or not count or length != 8 + 3 * count:
+        return None
+    components = set(data[position + 8 : end : 3])
+    return components if len(components) == count else None
+
+
+def _valid_sos(
+    data: bytes, position: int, length: int, end: int, frame_components: set[int]
+) -> bool:
+    if not frame_components or length < 6:
+        return False
+    count = data[position + 2]
+    components = data[position + 3 : end - 3 : 2]
+    return bool(
+        count
+        and length == 6 + 2 * count
+        and len(set(components)) == count
+        and set(components) <= frame_components
+    )
+
+
+def _next_marker(data: bytes, position: int, in_scan: bool) -> tuple[int, int, bool] | None:
+    saw_data = False
+    if in_scan:
+        marker = data.find(b"\xff", position)
+        if marker < 0:
+            return None
+        saw_data = marker > position
+        position = marker
+    elif data[position] != 0xFF:
+        return None
+    position += 1
+    while position < len(data) and data[position] == 0xFF:
+        position += 1  # marker fill bytes
+    if position == len(data):
+        return None
+    return data[position], position + 1, saw_data
+
+
 def _jpeg_end(data: bytes) -> int | None:
     """길이 있는 segment와 entropy scan을 선형 탐색해 주 이미지 EOI를 찾는다.
 
@@ -27,61 +72,34 @@ def _jpeg_end(data: bytes) -> int | None:
     frame_components: set[int] = set()
     in_scan = saw_scan = saw_data = False
     while position < len(data):
-        if in_scan:
-            marker = data.find(b"\xff", position)
-            if marker < 0:
-                return None
-            saw_data = saw_data or marker > position
-            position = marker
-        elif data[position] != 0xFF:
+        found = _next_marker(data, position, in_scan)
+        if found is None:
             return None
-        position += 1
-        while position < len(data) and data[position] == 0xFF:
-            position += 1  # marker fill bytes
-        if position == len(data):
-            return None
-        code = data[position]
-        position += 1
+        code, position, chunk_data = found
+        saw_data = saw_data or chunk_data
         if in_scan and code == 0:
             saw_data = True  # FF00 is an escaped entropy byte, not a marker.
             continue
-        if in_scan and 0xD0 <= code <= 0xD7:
-            continue  # restart marker: scan continues, no segment length.
-        if code == 0x01:
-            continue  # TEM has no length.
+        if (in_scan and 0xD0 <= code <= 0xD7) or code == 0x01:
+            continue
         if code == 0xD9:
             return position if frame_components and saw_scan and saw_data else None
-        if code < 0xC0 or code == 0xD8 or 0xD0 <= code <= 0xD7:
+        if code < 0xC0 or code == 0xD8 or 0xD0 <= code <= 0xD7 or position + 2 > len(data):
             return None
         in_scan = False
-        if position + 2 > len(data):
-            return None
         length = int.from_bytes(data[position : position + 2], "big")
         end = position + length
         if length < 2 or end > len(data):
             return None
         if 0xC0 <= code <= 0xCF and code not in {0xC4, 0xC8, 0xCC}:
-            if frame_components or length < 11:
+            parsed = (
+                None if frame_components else _parse_sof_components(data, position, length, end)
+            )
+            if not parsed:
                 return None
-            count = data[position + 7]
-            height = int.from_bytes(data[position + 3 : position + 5], "big")
-            width = int.from_bytes(data[position + 5 : position + 7], "big")
-            if not width or not height or not count or length != 8 + 3 * count:
-                return None
-            frame_components = set(data[position + 8 : end : 3])
-            if len(frame_components) != count:
-                return None
+            frame_components = parsed
         elif code == 0xDA:
-            if not frame_components or length < 6:
-                return None
-            count = data[position + 2]
-            components = data[position + 3 : end - 3 : 2]
-            if (
-                not count
-                or length != 6 + 2 * count
-                or len(set(components)) != count
-                or not set(components) <= frame_components
-            ):
+            if not _valid_sos(data, position, length, end, frame_components):
                 return None
             in_scan = saw_scan = True
         position = end

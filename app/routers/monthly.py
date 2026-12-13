@@ -264,6 +264,58 @@ def review_response(
     )
 
 
+async def _read_bounded_upload(
+    uploaded: StarletteUploadFile, max_bytes: int, too_large_message: str
+) -> bytes:
+    data = await uploaded.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(too_large_message)
+    return data
+
+
+async def _parse_uploaded_file(
+    file: StarletteUploadFile,
+    roster_file: object,
+    month: str,
+    form: FormData,
+) -> tuple[list[RawRequestRow], str, FormData]:
+    settings = get_settings()
+    filename = file.filename or ""
+    ext = f".{filename.lower().rsplit('.', 1)[-1]}" if "." in filename else ""
+    if ext not in ALLOWED_IMAGE_EXTS:
+        raise ValueError(
+            "요청서 파일: 지원하지 않는 파일 형식입니다. (png, jpg, jpeg, webp, heic, 표준 xlsx)"
+        )
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    data = await _read_bounded_upload(
+        file, max_bytes, f"요청서 파일이 너무 큽니다. (최대 {settings.max_upload_mb}MB)"
+    )
+    has_roster = isinstance(roster_file, StarletteUploadFile) and bool(roster_file.filename)
+    if ext == ".xlsx":
+        if has_roster:
+            raise ValueError("개인번호 명단은 요청서 사진과 함께 사용해 주세요.")
+        parsed = await extract_request(data, filename)
+        if parsed.month != month:
+            raise ValueError(
+                f"파일 처리 월({parsed.month})과 선택 월({month})이 다릅니다. 원본을 확인해 주세요."
+            )
+        return parsed.rows, "xlsx", form
+    if not isinstance(roster_file, StarletteUploadFile) or not roster_file.filename:
+        read = (await read_images([(data, filename, False)]))[0]
+        return read.rows, "image", FormData([*form.multi_items(), ("import_notice", read.notice)])
+    roster_data = await _read_bounded_upload(
+        roster_file,
+        max_bytes,
+        f"개인번호 명단 사진이 너무 큽니다. (최대 {settings.max_upload_mb}MB)",
+    )
+    payment, roster_read = await read_images(
+        [(data, filename, False), (roster_data, roster_file.filename or "", True)]
+    )
+    paired = merge_roster(payment.rows, roster_read.rows)
+    notice = join_notices(payment.notice, roster_read.notice, paired.import_notice)
+    return paired.rows, "image", FormData([*form.multi_items(), ("import_notice", notice)])
+
+
 @router.post("/upload")
 async def upload(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await monthly_form(request)
@@ -290,57 +342,8 @@ async def upload(request: Request, db: Session = Depends(get_db)) -> Response:
             raise ValueError("개인번호 명단과 함께 금액이 있는 요청서 사진을 선택해 주세요.")
         if pasted.strip():
             rows = parse_pasted_raw(pasted)
-        if isinstance(file, StarletteUploadFile) and file.filename:
-            settings = get_settings()
-            ext = f".{file.filename.lower().rsplit('.', 1)[-1]}" if "." in file.filename else ""
-            if ext not in ALLOWED_IMAGE_EXTS:
-                raise ValueError(
-                    "요청서 파일: 지원하지 않는 파일 형식입니다. (png, jpg, jpeg, webp, heic, 표준 xlsx)"
-                )
-            data = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
-            if len(data) > settings.max_upload_mb * 1024 * 1024:
-                raise ValueError(f"요청서 파일이 너무 큽니다. (최대 {settings.max_upload_mb}MB)")
-            if ext == ".xlsx":
-                if has_roster:
-                    raise ValueError("개인번호 명단은 요청서 사진과 함께 사용해 주세요.")
-                parsed = await extract_request(data, file.filename)
-                if parsed.month != month:
-                    raise ValueError(
-                        f"파일 처리 월({parsed.month})과 선택 월({month})이 다릅니다. 원본을 확인해 주세요."
-                    )
-                rows, source = parsed.rows, "xlsx"
-            else:
-                roster_data = None
-                if isinstance(roster_file, StarletteUploadFile) and roster_file.filename:
-                    roster_data = await roster_file.read(settings.max_upload_mb * 1024 * 1024 + 1)
-                    if len(roster_data) > settings.max_upload_mb * 1024 * 1024:
-                        raise ValueError(
-                            f"개인번호 명단 사진이 너무 큽니다. (최대 {settings.max_upload_mb}MB)"
-                        )
-                if roster_data is None:
-                    read = (await read_images([(data, file.filename, False)]))[0]
-                    rows = read.rows
-                    form = FormData([*form.multi_items(), ("import_notice", read.notice)])
-                elif isinstance(roster_file, StarletteUploadFile):
-                    payment, roster_read = await read_images(
-                        [
-                            (data, file.filename, False),
-                            (roster_data, roster_file.filename or "", True),
-                        ]
-                    )
-                    paired = merge_roster(payment.rows, roster_read.rows)
-                    rows = paired.rows
-                    form = FormData(
-                        [
-                            *form.multi_items(),
-                            (
-                                "import_notice",
-                                join_notices(
-                                    payment.notice, roster_read.notice, paired.import_notice
-                                ),
-                            ),
-                        ]
-                    )
+        elif isinstance(file, StarletteUploadFile) and file.filename:
+            rows, source, form = await _parse_uploaded_file(file, roster_file, month, form)
         if not rows:
             raise ValueError(
                 "인식된 인원이 없습니다. 사진을 다시 업로드하거나 표를 붙여넣기해 주세요."
@@ -578,8 +581,9 @@ def store_review_response(
         status = 400 if result.errors and not recover else 200
     except DraftError as exc:
         status, message = exc.status, str(exc)
-    except Exception:  # noqa: BLE001 - 초안 실패는 원문을 보존하고 안전하게 알린다.
+    except Exception as exc:  # noqa: BLE001 - 초안 실패는 원문을 보존하고 안전하게 알린다.
         db.rollback()
+        get_logger().error("초안 저장 실패(%s): 입력을 보존했습니다.", type(exc).__name__)
         status, message = (
             500,
             "초안을 저장하지 못했습니다. 화면의 입력을 보존했습니다. 다시 저장하세요.",
@@ -639,6 +643,139 @@ async def confirm(request: Request, db: Session = Depends(get_db)) -> Response:
     return await anyio.to_thread.run_sync(_confirm_sync, request, db, form)
 
 
+def _confirm_payload(
+    month: str,
+    rows: list[RawRequestRow],
+    deactivated: dict[str, str],
+    expected_count: str,
+    expected_amount: str,
+    import_notice: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "month": month,
+        "rows": [canonical_row(row, include_carry=True) for row in rows],
+        "deactivated": {
+            point: canonical_money(value, balance=True) for point, value in deactivated.items()
+        },
+        "expected_count": expected_count,
+        "expected_amount": canonical_money(expected_amount, expected=True),
+    }
+    if import_notice:
+        payload["import_notice"] = import_notice
+    return payload
+
+
+def _precheck_confirm(
+    form: FormData,
+    month: str,
+    result: Review,
+    deactivated: dict[str, str],
+    replay_error: str,
+) -> tuple[str, int] | None:
+    if result.pending_profiles:
+        return (
+            "기존 정보와 다른 항목의 값을 먼저 선택하세요.",
+            409 if form.get("review_token") else 400,
+        )
+    if result.errors:
+        if "month" in result.errors and form.get("review_token"):
+            try:
+                validate_month(month)
+            except ValueError:
+                pass
+            else:
+                return ("다른 작업으로 처리 월의 기준이 변경되었습니다. 다시 검수하세요.", 409)
+        return ("", 400)
+    if replay_error:
+        return (replay_error, 409)
+    if not matches_token(str(form.get("review_token", "")), result.digest):
+        return (
+            "목록·월·기준 정보가 변경되었거나 검수가 만료되었습니다. 새 변경 예상을 확인하고 다시 확정하세요.",
+            409,
+        )
+    _, errors = carry_values(result, deactivated, bindings_from_form(form))
+    if errors:
+        result.errors.update(errors)
+        return ("모든 처리 대상의 이월 잔액을 확인해 주세요.", 400)
+    if result.warnings and form.get("ack_warnings") != "yes":
+        return ("처리 월과 누락·합계 경고를 확인한 뒤 확인란을 선택해 주세요.", 400)
+    return None
+
+
+def _persist_confirm(
+    db: Session,
+    *,
+    admin_id: int,
+    form: FormData,
+    month: str,
+    result: Review,
+    carries: dict[str, int],
+    request_key: str,
+    payload: dict[str, Any],
+    draft: Any,
+) -> str:
+    # 검수 이후 생긴 이후 월 관측 뒤로 기록을 쓰지 않는다. 건너뛰지 않고 전체를 되돌린다.
+    later = [
+        observation
+        for observation in latest_observations(
+            db,
+            person_ids=[c.person_id for c in result.analysis.changes if c.person_id],
+        ).values()
+        if observation.month > month
+    ]
+    if later:
+        raise LedgerConflict(
+            "이후 월의 잔액 관측이 있는 인원이 있어 이 월을 확정할 수 없습니다. 다시 검수하세요."
+        )
+    backup_database()
+    before = {
+        p.point_no: profile_for_person(p)
+        for p in db.scalars(select(Person).options(joinedload(Person.team))).all()
+    }
+    operation = add_operation(
+        db,
+        request_key=request_key,
+        kind="monthly",
+        payload=payload,
+        actor_id=admin_id,
+        reason=f"{month} 월간 요청서 확정",
+        details={
+            "month": month,
+            "changes": [
+                {
+                    "point_no": c.point_no,
+                    "before": before.get(c.point_no),
+                    "action": c.action,
+                    "amount": c.amount,
+                    "carry_balance": carries[c.point_no],
+                }
+                for c in result.analysis.changes
+            ],
+        },
+        result_url=f"/monthly?done=1&operation={request_key}",
+    )
+    apply_analysis(db, result.analysis)
+    db.flush()
+    people = {p.point_no: p for p in db.scalars(select(Person)).all()}
+    carry_map = {people[c.point_no].id: carries[c.point_no] for c in result.analysis.changes}
+    amount_map = {people[c.point_no].id: c.amount for c in result.analysis.changes}
+    records = build_balance_records(db, month, carry_map, amount_map)
+    by_id = {p.id: p for p in people.values()}
+    notes = {row.point_no: row.note for row in result.rows}
+    for record in records:
+        person = by_id[record.person_id]
+        record.note = notes.get(person.point_no, "")
+        person.version += 1
+        person.current_carry_balance, person.current_amount = (
+            record.carry_balance,
+            record.amount,
+        )
+    create_monthly_snapshot(db, month, records, commit=False, operation_id=operation.id)
+    confirm_draft(draft, payload_from_form(form), operation.result_url)
+    db.commit()
+    return operation.result_url
+
+
 def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     expected_count, expected_amount = (
@@ -651,18 +788,10 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
         return _error_response(request, db, month, str(exc))
     deactivated = deactivated_from_form(form)
     request_key = str(form.get("request_key", ""))
-    payload = {
-        "month": month,
-        "rows": [canonical_row(row, include_carry=True) for row in rows],
-        "deactivated": {
-            point: canonical_money(value, balance=True) for point, value in deactivated.items()
-        },
-        "expected_count": expected_count,
-        "expected_amount": canonical_money(expected_amount, expected=True),
-    }
     import_notice = normalize_notice(str(form.get("import_notice", "")))
-    if import_notice:
-        payload["import_notice"] = import_notice
+    payload = _confirm_payload(
+        month, rows, deactivated, expected_count, expected_amount, import_notice
+    )
     replay_error = ""
     try:
         replay = find_replay(db, request_key, "monthly", payload)
@@ -671,12 +800,7 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
     except ValueError as exc:
         replay_error = str(exc)
     result = review_rows(
-        db,
-        month,
-        rows,
-        expected_count,
-        expected_amount,
-        import_notice=import_notice,
+        db, month, rows, expected_count, expected_amount, import_notice=import_notice
     )
 
     def response(message: str = "", status: int = 400) -> Response:
@@ -700,36 +824,10 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
             status=status,
         )
 
-    if result.pending_profiles:
-        return response(
-            "기존 정보와 다른 항목의 값을 먼저 선택하세요.",
-            409 if form.get("review_token") else 400,
-        )
-    if result.errors:
-        if "month" in result.errors and form.get("review_token"):
-            try:
-                validate_month(month)
-            except ValueError:
-                pass
-            else:
-                return response(
-                    "다른 작업으로 처리 월의 기준이 변경되었습니다. 다시 검수하세요.", 409
-                )
-        return response()
-    if replay_error:
-        return response(replay_error, 409)
+    precheck = _precheck_confirm(form, month, result, deactivated, replay_error)
+    if precheck is not None:
+        return response(*precheck)
     token = str(form.get("review_token", ""))
-    if not matches_token(token, result.digest):
-        return response(
-            "목록·월·기준 정보가 변경되었거나 검수가 만료되었습니다. 새 변경 예상을 확인하고 다시 확정하세요.",
-            409,
-        )
-    carries, errors = carry_values(result, deactivated, bindings_from_form(form))
-    if errors:
-        result.errors.update(errors)
-        return response("모든 처리 대상의 이월 잔액을 확인해 주세요.")
-    if result.warnings and form.get("ack_warnings") != "yes":
-        return response("처리 월과 누락·합계 경고를 확인한 뒤 확인란을 선택해 주세요.")
     # SQLite writer를 먼저 직렬화하고 승인한 상태를 같은 트랜잭션 안에서 재검증한다.
     db.rollback()
     try:
@@ -739,12 +837,7 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
             db.rollback()
             return RedirectResponse(replay.result_url, status_code=303)
         locked = review_rows(
-            db,
-            month,
-            rows,
-            expected_count,
-            expected_amount,
-            import_notice=import_notice,
+            db, month, rows, expected_count, expected_amount, import_notice=import_notice
         )
         if locked.errors or locked.pending_profiles or not matches_token(token, locked.digest):
             result = locked
@@ -756,72 +849,25 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
             result.errors.update(locked_errors)
             db.rollback()
             return response()
+        admin_id = int(request.session["admin_id"])
         draft = verify_draft_for_confirm(
             db,
             draft_id=str(form.get("draft_id", "")),
-            owner_id=int(request.session["admin_id"]),
+            owner_id=admin_id,
             version=str(form.get("draft_version", "")),
             request_key=request_key,
         )
-        # 검수 이후 생긴 이후 월 관측 뒤로 기록을 쓰지 않는다. 건너뛰지 않고 전체를 되돌린다.
-        later = [
-            observation
-            for observation in latest_observations(
-                db,
-                person_ids=[c.person_id for c in result.analysis.changes if c.person_id],
-            ).values()
-            if observation.month > month
-        ]
-        if later:
-            raise LedgerConflict(
-                "이후 월의 잔액 관측이 있는 인원이 있어 이 월을 확정할 수 없습니다. 다시 검수하세요."
-            )
-        backup_database()
-        before = {
-            p.point_no: profile_for_person(p)
-            for p in db.scalars(select(Person).options(joinedload(Person.team))).all()
-        }
-        operation = add_operation(
+        result_url = _persist_confirm(
             db,
+            admin_id=admin_id,
+            form=form,
+            month=month,
+            result=result,
+            carries=carries,
             request_key=request_key,
-            kind="monthly",
             payload=payload,
-            actor_id=int(request.session["admin_id"]),
-            reason=f"{month} 월간 요청서 확정",
-            details={
-                "month": month,
-                "changes": [
-                    {
-                        "point_no": c.point_no,
-                        "before": before.get(c.point_no),
-                        "action": c.action,
-                        "amount": c.amount,
-                        "carry_balance": carries[c.point_no],
-                    }
-                    for c in result.analysis.changes
-                ],
-            },
-            result_url=f"/monthly?done=1&operation={request_key}",
+            draft=draft,
         )
-        apply_analysis(db, result.analysis)
-        db.flush()
-        people = {p.point_no: p for p in db.scalars(select(Person)).all()}
-        carry_map = {people[c.point_no].id: carries[c.point_no] for c in result.analysis.changes}
-        amount_map = {people[c.point_no].id: c.amount for c in result.analysis.changes}
-        records = build_balance_records(db, month, carry_map, amount_map)
-        by_id = {p.id: p for p in people.values()}
-        notes = {row.point_no: row.note for row in result.rows}
-        for record in records:
-            person = by_id[record.person_id]
-            record.note = notes.get(person.point_no, "")
-            person.version += 1
-            person.current_carry_balance, person.current_amount = (
-                record.carry_balance,
-                record.amount,
-            )
-        create_monthly_snapshot(db, month, records, commit=False, operation_id=operation.id)
-        confirm_draft(draft, payload_from_form(form), operation.result_url)
-        db.commit()
     except DraftError as exc:
         db.rollback()
         return response(str(exc), exc.status)
@@ -834,13 +880,13 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
     except (IntegrityError, OperationalError):
         db.rollback()
         return response("다른 작업과 충돌했습니다. 다시 검수한 뒤 확정해 주세요.", 409)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         db.rollback()
-        get_logger().error("월간 확정 실패: 변경을 롤백했습니다.")
+        get_logger().error("월간 확정 실패(%s): 변경을 롤백했습니다.", type(exc).__name__)
         return response(
             "확정 처리 중 오류가 발생했습니다. 입력을 보존했습니다. 다시 시도해 주세요.", 500
         )
-    return RedirectResponse(operation.result_url, status_code=303)
+    return RedirectResponse(result_url, status_code=303)
 
 
 @router.get("/template.xlsx")

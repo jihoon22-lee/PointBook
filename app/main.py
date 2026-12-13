@@ -143,45 +143,32 @@ class RequestSizeLimitMiddleware:
         self.default_limit = default_limit
         self.path_limits = path_limits or {}
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
-            await self.app(scope, receive, send)
-            return
-        limit = self.path_limits.get(scope["path"], self.default_limit)
-        content_length = next(
-            (value for key, value in scope["headers"] if key == b"content-length"), None
-        )
-        if content_length is not None:
-            try:
-                if int(content_length.decode("ascii").strip()) > limit:
-                    await _too_large_response(scope, limit)(scope, receive, send)
-                    return
-            except ValueError:
-                pass
-            size = 0
-            response_started = False
+    async def _stream_bounded(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
+        size = 0
+        response_started = False
 
-            async def bounded_receive() -> Message:
-                nonlocal size
-                message = await receive()
-                if message["type"] == "http.request":
-                    size += len(message.get("body", b""))
-                    if size > limit:
-                        raise _PayloadTooLarge
-                return message
+        async def bounded_receive() -> Message:
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    raise _PayloadTooLarge
+            return message
 
-            async def tracked_send(message: Message) -> None:
-                nonlocal response_started
-                if message["type"] == "http.response.start":
-                    response_started = True
-                await send(message)
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
 
-            try:
-                await self.app(scope, bounded_receive, tracked_send)
-            except _PayloadTooLarge:
-                if not response_started:
-                    await _too_large_response(scope, limit)(scope, receive, send)
-            return
+        try:
+            await self.app(scope, bounded_receive, tracked_send)
+        except _PayloadTooLarge:
+            if not response_started:
+                await _too_large_response(scope, limit)(scope, receive, send)
+
+    async def _buffer_chunked(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
         # Content-Length 없는 chunked 요청은 단일 bytearray로 한도만 확인해 CSRF 전 413을 보장한다.
         buffer = bytearray()
         while True:
@@ -205,6 +192,25 @@ class RequestSizeLimitMiddleware:
             return {"type": "http.request", "body": bytes(buffer), "more_body": False}
 
         await self.app(scope, replayed_receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
+            await self.app(scope, receive, send)
+            return
+        limit = self.path_limits.get(scope["path"], self.default_limit)
+        content_length = next(
+            (value for key, value in scope["headers"] if key == b"content-length"), None
+        )
+        if content_length is not None:
+            try:
+                if int(content_length.decode("ascii").strip()) > limit:
+                    await _too_large_response(scope, limit)(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+            await self._stream_bounded(scope, receive, send, limit)
+            return
+        await self._buffer_chunked(scope, receive, send, limit)
 
 
 def create_app() -> FastAPI:

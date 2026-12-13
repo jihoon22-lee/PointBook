@@ -220,6 +220,108 @@ def validate_schema(bind: Engine | Connection | None = None, *, full: bool = Tru
             raise RuntimeError("앱 DB 도메인 제약이 일치하지 않습니다.")
 
 
+def _check_unversioned_columns(
+    inspector: object,
+    expected: dict[str, set[str]],
+    columns: dict[str, dict[str, dict[str, object]]],
+    *,
+    modern: bool,
+) -> bool:
+    integers = {
+        "id",
+        "snapshot_id",
+        "person_id",
+        "team_id",
+        "carry_balance",
+        "amount",
+        "usage",
+        "total",
+        "current_carry_balance",
+        "current_amount",
+        "auth_version",
+    }
+    lengths = {
+        "point_no": 8,
+        "month": 7,
+        "password_hash": 200,
+        "color": 20,
+        "status": 20,
+        "account_type": 20,
+    }
+    for table, names in expected.items():
+        if set(columns[table]) != names:
+            return False
+        for name, column in columns[table].items():
+            nullable = name == "team_id" or (modern and table == "people" and name == "personal_no")
+            if bool(column["nullable"]) != nullable:
+                return False
+            expected_type = (
+                "INTEGER"
+                if name in integers
+                else "DATETIME"
+                if name == "created_at"
+                else f"VARCHAR({lengths.get(name, 50)})"
+            )
+            if str(column["type"]) != expected_type:
+                return False
+        if inspector.get_pk_constraint(table)["constrained_columns"] != ["id"]:  # type: ignore[attr-defined]
+            return False
+    return True
+
+
+def _check_unversioned_constraints(
+    inspector: object, expected: dict[str, set[str]], *, modern: bool, hardened: bool
+) -> bool:
+    unique = {
+        "teams": {("name",)},
+        "admin_users": {("username",)},
+        "monthly_snapshots": {("month",)},
+        "balance_records": {("snapshot_id", "person_id")},
+        "people": {("point_no",)} if modern else {("personal_no", "name")},
+    }
+    for table, keys in unique.items():
+        actual = {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table)}  # type: ignore[attr-defined]
+        actual.update(
+            tuple(str(name) for name in c["column_names"])
+            for c in inspector.get_indexes(table)  # type: ignore[attr-defined]
+            if c["unique"]
+        )
+        if actual != keys:
+            return False
+    expected_fks = {
+        "people": {(("team_id",), "teams", ("id",))},
+        "balance_records": {
+            (("person_id",), "people", ("id",)),
+            (("snapshot_id",), "monthly_snapshots", ("id",)),
+        },
+    }
+    for table in expected:
+        actual_fks = {
+            (tuple(f["constrained_columns"]), f["referred_table"], tuple(f["referred_columns"]))
+            for f in inspector.get_foreign_keys(table)  # type: ignore[attr-defined]
+        }
+        if actual_fks != expected_fks.get(table, set()):
+            return False
+    expected_checks = {
+        "people": {
+            "ck_people_status": "status IN ('active', 'inactive')",
+            "ck_people_account_type": "account_type IN ('person', 'shared')",
+            "ck_people_shared_active": "account_type != 'shared' OR status = 'active'",
+            "ck_people_carry": "current_carry_balance >= 0 AND typeof(current_carry_balance) = 'integer'",
+            "ck_people_amount": "current_amount >= 0 AND typeof(current_amount) = 'integer'",
+        },
+        "balance_records": {
+            "ck_records_carry": "carry_balance >= 0 AND typeof(carry_balance) = 'integer'",
+            "ck_records_amount": "amount >= 0 AND typeof(amount) = 'integer'",
+        },
+    }
+    for table in expected:
+        actual_checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints(table)}  # type: ignore[attr-defined]
+        if actual_checks != (expected_checks.get(table, {}) if hardened else {}):
+            return False
+    return True
+
+
 def _known_unversioned_revision(
     bind: Engine | Connection | None = None, *, allow_extra_tables: bool = False
 ) -> str | None:
@@ -262,99 +364,16 @@ def _known_unversioned_revision(
     columns = {table: {c["name"]: c for c in inspector.get_columns(table)} for table in expected}
     modern = "point_no" in columns["people"]
     hardened = "auth_version" in columns["admin_users"]
+    if hardened and not modern:
+        return None
     if hardened:
-        if not modern:
-            return None
         expected["admin_users"].add("auth_version")
     if modern:
         expected["people"].update({"point_no", "account_type"})
-    integers = {
-        "id",
-        "snapshot_id",
-        "person_id",
-        "team_id",
-        "carry_balance",
-        "amount",
-        "usage",
-        "total",
-        "current_carry_balance",
-        "current_amount",
-        "auth_version",
-    }
-    for table, names in expected.items():
-        if set(columns[table]) != names:
-            return None
-        for name, column in columns[table].items():
-            nullable = name == "team_id" or (modern and table == "people" and name == "personal_no")
-            if bool(column["nullable"]) != nullable:
-                return None
-            lengths = {
-                "point_no": 8,
-                "month": 7,
-                "password_hash": 200,
-                "color": 20,
-                "status": 20,
-                "account_type": 20,
-            }
-            kind = str(column["type"])
-            expected_type = (
-                "INTEGER"
-                if name in integers
-                else "DATETIME"
-                if name == "created_at"
-                else f"VARCHAR({lengths.get(name, 50)})"
-            )
-            if kind != expected_type:
-                return None
-        if inspector.get_pk_constraint(table)["constrained_columns"] != ["id"]:
-            return None
-    unique = {
-        "teams": {("name",)},
-        "admin_users": {("username",)},
-        "monthly_snapshots": {("month",)},
-        "balance_records": {("snapshot_id", "person_id")},
-        "people": {("point_no",)} if modern else {("personal_no", "name")},
-    }
-    for table, keys in unique.items():
-        actual = {tuple(c["column_names"]) for c in inspector.get_unique_constraints(table)}
-        actual.update(
-            tuple(str(name) for name in c["column_names"])
-            for c in inspector.get_indexes(table)
-            if c["unique"]
-        )
-        if actual != keys:
-            return None
-    expected_fks = {
-        "people": {(("team_id",), "teams", ("id",))},
-        "balance_records": {
-            (("person_id",), "people", ("id",)),
-            (("snapshot_id",), "monthly_snapshots", ("id",)),
-        },
-    }
-    for table in expected:
-        actual_fks = {
-            (tuple(f["constrained_columns"]), f["referred_table"], tuple(f["referred_columns"]))
-            for f in inspector.get_foreign_keys(table)
-        }
-        if actual_fks != expected_fks.get(table, set()):
-            return None
-    expected_checks = {
-        "people": {
-            "ck_people_status": "status IN ('active', 'inactive')",
-            "ck_people_account_type": "account_type IN ('person', 'shared')",
-            "ck_people_shared_active": "account_type != 'shared' OR status = 'active'",
-            "ck_people_carry": "current_carry_balance >= 0 AND typeof(current_carry_balance) = 'integer'",
-            "ck_people_amount": "current_amount >= 0 AND typeof(current_amount) = 'integer'",
-        },
-        "balance_records": {
-            "ck_records_carry": "carry_balance >= 0 AND typeof(carry_balance) = 'integer'",
-            "ck_records_amount": "amount >= 0 AND typeof(amount) = 'integer'",
-        },
-    }
-    for table in expected:
-        actual_checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints(table)}
-        if actual_checks != (expected_checks.get(table, {}) if hardened else {}):
-            return None
+    if not _check_unversioned_columns(inspector, expected, columns, modern=modern):  # type: ignore[arg-type]
+        return None
+    if not _check_unversioned_constraints(inspector, expected, modern=modern, hardened=hardened):
+        return None
     if hardened:
         return "c14a04000001"
     return "b7d9f2a1c4e6" if modern else INITIAL_SCHEMA_REVISION

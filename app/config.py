@@ -95,8 +95,10 @@ class Settings(BaseSettings):
             warnings.append("SECRET_KEY가 기본값입니다. .env에서 임의의 긴 문자열로 변경하세요.")
         if self.admin_password == DEFAULT_ADMIN_PASSWORD:
             warnings.append("ADMIN_PASSWORD가 기본값입니다. .env에서 변경하세요.")
-        if self.ai_provider == "gemini" and not self.gemini_api_key:
+        if self.ai_provider == "gemini" and not self.gemini_api_key.strip():
             warnings.append("AI_PROVIDER=gemini인데 GEMINI_API_KEY가 비어 있습니다.")
+        if self.ai_provider == "openai" and not self.openai_api_key.strip():
+            warnings.append("AI_PROVIDER=openai인데 OPENAI_API_KEY가 비어 있습니다.")
         return warnings
 
 

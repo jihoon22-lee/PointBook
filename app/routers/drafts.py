@@ -11,6 +11,7 @@ from starlette.datastructures import FormData
 from app.auth import csrf_token, require_login
 from app.config import get_settings
 from app.db import get_db
+from app.logging import get_logger
 from app.models import MonthlyDraft, utcnow
 from app.services.drafts import (
     DraftError,
@@ -85,8 +86,9 @@ def _draft_save_sync(request: Request, db: Session, form: FormData) -> Response:
         return JSONResponse({"error": str(exc)}, status_code=exc.status)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         db.rollback()
+        get_logger().error("초안 API 저장 실패(%s): 변경을 롤백했습니다.", type(exc).__name__)
         return JSONResponse(
             {"error": "초안을 저장하지 못했습니다. 입력은 이 화면에 남아 있습니다."},
             status_code=500,
