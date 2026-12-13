@@ -3,6 +3,7 @@ import re
 import secrets
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import case, func, or_, select
@@ -97,10 +98,16 @@ def _form_context(
 
 
 async def _save_profile(request: Request, db: Session, person_id: int | None) -> Response:
+    values = await _person_form_values(request)
+    return await anyio.to_thread.run_sync(_save_profile_sync, request, db, person_id, values)
+
+
+def _save_profile_sync(
+    request: Request, db: Session, person_id: int | None, values: dict[str, str]
+) -> Response:
     person = db.get(Person, person_id) if person_id is not None else None
     if person_id is not None and person is None:
         return RedirectResponse("/people", status_code=303)
-    values = await _person_form_values(request)
     try:
         payload = profile_payload(values, person_id)
         if values["intent"] == "apply":

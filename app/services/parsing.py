@@ -41,8 +41,10 @@ class RawRequestRow:
     account_type_input: str = ""
 
     def __post_init__(self) -> None:
-        # Excel LF와 브라우저 폼 CRLF를 같은 비고로 검수한다. 빈 줄도 보존한다.
+        # Excel LF와 브라우저 폼 CRLF를 같은 문자열로 검수한다. 빈 줄도 보존한다.
         self.note = self.note.replace("\r\n", "\n").replace("\r", "\n")
+        self.source_warning = self.source_warning.replace("\r\n", "\n").replace("\r", "\n")
+        self.source_issue = self.source_issue.replace("\r\n", "\n").replace("\r", "\n")
 
     def validated(self) -> RequestRow:
         if self.source_issue:

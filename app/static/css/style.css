@@ -259,6 +259,7 @@ tbody tr:hover td { background: #f8fafc; }
   padding: 3px 10px;
   border-radius: 999px;
   font-size: 0.82rem;
+  background: #475569;
   color: #fff;
   white-space: nowrap;
   font-weight: 500;

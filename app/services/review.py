@@ -25,6 +25,7 @@ from app.services.balance import previous_totals
 from app.services.carry_inputs import parse_carry_input
 from app.services.dates import current_month, validate_month
 from app.services.identifiers import format_point_no, normalize_point_no
+from app.services.import_notes import normalize_notice
 from app.services.parsing import MAX_REQUEST_ROWS, ROW_FIELDS, RawRequestRow, stored_row
 from app.services.request_profiles import prepare, reset_target
 from app.services.sync import ABSENT_ACTIONS, ACTION_DEACTIVATED, RequestRow, SyncAnalysis, analyze
@@ -234,6 +235,7 @@ def review_rows(
 ) -> Review:
     # 제출 원문은 재전송 대조에도 쓰므로 보완은 복사본에만 적용한다.
     raw_rows = [replace(raw) for raw in raw_rows]
+    import_notice = normalize_notice(import_notice)
     result = Review(raw_rows=raw_rows, month=month, import_notice=import_notice)
     result.warnings.extend(row.source_warning for row in raw_rows if row.source_warning)
     if import_notice:

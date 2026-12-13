@@ -17,7 +17,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --locked --group dev
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
@@ -28,7 +28,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --locked --group dev
       - run: uv run mypy app scripts
 
   test:
@@ -38,7 +38,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --locked --group dev
       - run: uv run pytest --cov=app --cov-report=term-missing --cov-fail-under=85
 
   migrations:
@@ -48,7 +48,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --locked --group dev
       - name: 마이그레이션 검증 (빈 DB upgrade head + 드리프트 확인)
         run: |
           export DATABASE_PATH=/tmp/ci_pointbook.db
@@ -62,7 +62,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --locked --group dev
       - run: uv run pip-audit
 
   secret-scan:

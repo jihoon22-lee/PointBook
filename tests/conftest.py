@@ -6,10 +6,21 @@ from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
 
 from app import db as db_module
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.main import app
 from app.models import AdminUser
 from app.services.rate_limit import login_limiter
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dotenv(monkeypatch):
+    # 로컬 체크아웃에 운영 .env가 있어도 Settings() 직접 호출이 외부 키를 읽지 않게 격리한다.
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    for key in ("OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture(autouse=True)

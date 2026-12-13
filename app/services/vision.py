@@ -118,7 +118,8 @@ async def read_images(
     settings = get_settings()
     normalized = []
     for data, filename, roster in documents:
-        data, _mime = normalize_image(
+        data, _mime = await asyncio.to_thread(
+            normalize_image,
             data,
             filename,
             max_bytes=settings.max_upload_mb * 1024 * 1024,

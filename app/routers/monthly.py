@@ -2,6 +2,7 @@ import re
 import uuid
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import select, text
@@ -39,7 +40,7 @@ from app.services.drafts import (
 )
 from app.services.history import profile_for_person
 from app.services.identifiers import normalize_point_no
-from app.services.import_notes import join_notices, split_notice
+from app.services.import_notes import join_notices, normalize_notice, split_notice
 from app.services.ledger import LedgerConflict, add_operation, find_replay
 from app.services.observations import latest_observations
 from app.services.paired_images import merge_roster
@@ -343,12 +344,23 @@ async def upload(request: Request, db: Session = Depends(get_db)) -> Response:
                 "인식된 인원이 없습니다. 사진을 다시 업로드하거나 표를 붙여넣기해 주세요."
             )
     except ValueError as exc:
-        return _error_response(request, db, month, str(exc), pasted)
+        return await anyio.to_thread.run_sync(_error_response, request, db, month, str(exc), pasted)
     finally:
         for _, uploaded in form.multi_items():
             if isinstance(uploaded, StarletteUploadFile):
                 await uploaded.close()
     # 표준 XLSX는 유형 계약을 그대로 쓴다. 다른 입력도 유형이 생략된 행만 보완한다.
+    return await anyio.to_thread.run_sync(_finish_upload, request, db, month, rows, source, form)
+
+
+def _finish_upload(
+    request: Request,
+    db: Session,
+    month: str,
+    rows: list[RawRequestRow],
+    source: str,
+    form: FormData,
+) -> Response:
     if source != "xlsx":
         shared_points = set(
             db.scalars(select(Person.point_no).where(Person.account_type == "shared"))
@@ -371,6 +383,10 @@ async def upload(request: Request, db: Session = Depends(get_db)) -> Response:
 async def link_person(request: Request, db: Session = Depends(get_db)) -> Response:
     """선택한 인원의 포인트번호를 보완하고 프로필 차이는 별도 확인한다."""
     form = await monthly_form(request)
+    return await anyio.to_thread.run_sync(_link_person_sync, request, db, form)
+
+
+def _link_person_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     try:
         rows = raw_rows_from_form(form)
@@ -433,6 +449,10 @@ async def link_person(request: Request, db: Session = Depends(get_db)) -> Respon
 async def choose_profile(request: Request, db: Session = Depends(get_db)) -> Response:
     """화면에 표시된 비교에 대한 선택만 초안에 저장한다."""
     form = await monthly_form(request)
+    return await anyio.to_thread.run_sync(_choose_profile_sync, request, db, form)
+
+
+def _choose_profile_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     try:
         rows = raw_rows_from_form(form)
@@ -492,6 +512,10 @@ async def choose_profile(request: Request, db: Session = Depends(get_db)) -> Res
 @router.post("/review")
 async def review(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await monthly_form(request)
+    return await anyio.to_thread.run_sync(_review_sync, request, db, form)
+
+
+def _review_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     try:
         recover = request.url.path == "/monthly/recover-roster"
@@ -517,7 +541,7 @@ def store_review_response(
     expected_amount = str(form.get("expected_amount", ""))
     deactivated = deactivated_from_form(form)
     key = str(form.get("request_key", "")) or uuid.uuid4().hex
-    import_notice = str(form.get("import_notice", ""))
+    import_notice = normalize_notice(str(form.get("import_notice", "")))
     result: Review | None = None
     info: dict[str, Any] = {
         "draft_id": str(form.get("draft_id", "")),
@@ -592,14 +616,24 @@ async def start_monthly(request: Request, db: Session = Depends(get_db)) -> Resp
     for _, uploaded in form.multi_items():
         if isinstance(uploaded, StarletteUploadFile):
             await uploaded.close()
-    return store_review_response(
-        request, db, str(form.get("month", current_month())), [RawRequestRow()], source="manual"
+    return await anyio.to_thread.run_sync(
+        lambda: store_review_response(
+            request,
+            db,
+            str(form.get("month", current_month())),
+            [RawRequestRow()],
+            source="manual",
+        )
     )
 
 
 @router.post("/confirm")
 async def confirm(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await monthly_form(request)
+    return await anyio.to_thread.run_sync(_confirm_sync, request, db, form)
+
+
+def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     expected_count, expected_amount = (
         str(form.get("expected_count", "")),
@@ -620,8 +654,9 @@ async def confirm(request: Request, db: Session = Depends(get_db)) -> Response:
         "expected_count": expected_count,
         "expected_amount": canonical_money(expected_amount, expected=True),
     }
-    if form.get("import_notice"):
-        payload["import_notice"] = str(form["import_notice"])
+    import_notice = normalize_notice(str(form.get("import_notice", "")))
+    if import_notice:
+        payload["import_notice"] = import_notice
     replay_error = ""
     try:
         replay = find_replay(db, request_key, "monthly", payload)
@@ -635,7 +670,7 @@ async def confirm(request: Request, db: Session = Depends(get_db)) -> Response:
         rows,
         expected_count,
         expected_amount,
-        import_notice=str(form.get("import_notice", "")),
+        import_notice=import_notice,
     )
 
     def response(message: str = "", status: int = 400) -> Response:
@@ -703,7 +738,7 @@ async def confirm(request: Request, db: Session = Depends(get_db)) -> Response:
             rows,
             expected_count,
             expected_amount,
-            import_notice=str(form.get("import_notice", "")),
+            import_notice=import_notice,
         )
         if locked.errors or locked.pending_profiles or not matches_token(token, locked.digest):
             result = locked

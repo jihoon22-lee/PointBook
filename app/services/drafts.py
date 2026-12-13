@@ -18,6 +18,7 @@ from app.services.absent_carries import (
     preserved_from_form,
     reconcile,
 )
+from app.services.import_notes import normalize_notice
 from app.services.ledger import ledger_version, start_write, validate_request_key
 from app.services.parsing import MAX_REQUEST_ROWS, RawRequestRow, stored_row
 from app.services.review import (
@@ -69,7 +70,7 @@ def draft_payload(
         "expected_amount": expected_amount,
         "source": source,
         "review_token": review_token,
-        "import_notice": import_notice,
+        "import_notice": normalize_notice(import_notice),
     }
     if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_DRAFT_BYTES:
         raise DraftError(

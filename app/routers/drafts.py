@@ -1,10 +1,12 @@
 import json
 import uuid
 
+import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.datastructures import FormData
 
 from app.auth import csrf_token, require_login
 from app.config import get_settings
@@ -57,6 +59,10 @@ def draft_session(request: Request) -> Response:
 @router.post("/save")
 async def draft_save(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await request.form(max_files=0, max_fields=MAX_REVIEW_FORM_FIELDS)
+    return await anyio.to_thread.run_sync(_draft_save_sync, request, db, form)
+
+
+def _draft_save_sync(request: Request, db: Session, form: FormData) -> Response:
     try:
         payload = payload_from_form(form)
         fork = form.get("fork") == "yes"
@@ -139,6 +145,10 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
 @router.post("/{draft_id}/delete")
 async def draft_delete(draft_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
     form = await request.form()
+    return await anyio.to_thread.run_sync(_draft_delete_sync, draft_id, request, db, form)
+
+
+def _draft_delete_sync(draft_id: str, request: Request, db: Session, form: FormData) -> Response:
     try:
         if form.get("confirm_delete") != "yes":
             raise DraftError("초안 삭제 확인이 필요합니다.")

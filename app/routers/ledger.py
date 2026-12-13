@@ -2,6 +2,7 @@ import json
 import uuid
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import func, select
@@ -248,6 +249,12 @@ def adjustment_form(person_id: int, request: Request, db: Session = Depends(get_
 
 async def _preview(request: Request, db: Session, kind: str, person_id: int) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_preview_sync, request, db, kind, person_id, values)
+
+
+def _preview_sync(
+    request: Request, db: Session, kind: str, person_id: int, values: dict[str, str]
+) -> Response:
     try:
         plan = _build(db, kind, person_id, values)
         return _form(request, db, kind, person_id, values, plan=plan)
@@ -257,6 +264,12 @@ async def _preview(request: Request, db: Session, kind: str, person_id: int) -> 
 
 async def _apply(request: Request, db: Session, kind: str, person_id: int) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_apply_sync, request, db, kind, person_id, values)
+
+
+def _apply_sync(
+    request: Request, db: Session, kind: str, person_id: int, values: dict[str, str]
+) -> Response:
     try:
         candidate = _build(db, kind, person_id, values)
         replay = find_replay(db, values["request_key"], kind, candidate.payload)
@@ -363,6 +376,10 @@ def integrity(request: Request, db: Session = Depends(get_db)) -> Response:
 @router.post("/repair/preview")
 async def repair_preview(request: Request, db: Session = Depends(get_db)) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_repair_preview_sync, request, db, values)
+
+
+def _repair_preview_sync(request: Request, db: Session, values: dict[str, str]) -> Response:
     try:
         plan = repair_plan(db, reason=values["reason"], request_key=values["request_key"])
         return _integrity_page(request, db, values=values, plan=plan)
@@ -373,6 +390,10 @@ async def repair_preview(request: Request, db: Session = Depends(get_db)) -> Res
 @router.post("/repair/apply")
 async def repair_apply(request: Request, db: Session = Depends(get_db)) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_repair_apply_sync, request, db, values)
+
+
+def _repair_apply_sync(request: Request, db: Session, values: dict[str, str]) -> Response:
     try:
         payload: dict[str, Any] = {
             "reason": _reason(values["reason"]),
