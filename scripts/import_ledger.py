@@ -97,22 +97,25 @@ def _apply(data: LedgerData, *, replace_empty_history_people: bool) -> tuple[Led
     database_url = db_module.default_database_url()
     database_path = Path(database_url.removeprefix("sqlite:///"))
     db_module.configure_database(database_url)
-    if database_path.is_file():
-        backup = backup_database()
-        if backup is None or not backup.is_file() or backup.stat().st_size == 0:
-            raise LedgerImportError("실제 DB 백업에 실패하여 적용을 중단했습니다.")
-    db_module.init_db()
-    with db_module.SessionLocal() as db:
-        # 분석과 적용 사이에 새 관측이 추가되지 않게 같은 쓰기 잠금으로 묶는다.
-        db.execute(text("BEGIN IMMEDIATE"))
-        plan = analyze_ledger_import(
-            db,
-            data,
-            replace_empty_history_people=replace_empty_history_people,
-        )
-        result = apply_ledger_import(db, plan)
-        db.commit()
-        return plan, result.deleted_accounts
+    try:
+        if database_path.is_file():
+            backup = backup_database()
+            if backup is None or not backup.is_file() or backup.stat().st_size == 0:
+                raise LedgerImportError("실제 DB 백업에 실패하여 적용을 중단했습니다.")
+        db_module.init_db()
+        with db_module.SessionLocal() as db:
+            # 분석과 적용 사이에 새 관측이 추가되지 않게 같은 쓰기 잠금으로 묶는다.
+            db.execute(text("BEGIN IMMEDIATE"))
+            plan = analyze_ledger_import(
+                db,
+                data,
+                replace_empty_history_people=replace_empty_history_people,
+            )
+            result = apply_ledger_import(db, plan)
+            db.commit()
+            return plan, result.deleted_accounts
+    finally:
+        db_module.engine.dispose()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

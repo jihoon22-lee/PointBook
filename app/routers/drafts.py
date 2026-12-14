@@ -1,14 +1,17 @@
 import json
 import uuid
 
+import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.datastructures import FormData
 
 from app.auth import csrf_token, require_login
 from app.config import get_settings
 from app.db import get_db
+from app.logging import get_logger
 from app.models import MonthlyDraft, utcnow
 from app.services.drafts import (
     DraftError,
@@ -18,6 +21,7 @@ from app.services.drafts import (
     payload_from_form,
     save_draft,
 )
+from app.services.ledger import ledger_version
 from app.services.parsing import MAX_REVIEW_FORM_FIELDS, RawRequestRow
 from app.services.review import review_rows
 from app.template_utils import render
@@ -25,24 +29,29 @@ from app.template_utils import render
 router = APIRouter(prefix="/drafts", dependencies=[Depends(require_login)], tags=["drafts"])
 
 
-@router.get("")
-def draft_list(request: Request, db: Session = Depends(get_db)) -> Response:
-    entries = list(
+def _active_drafts(db: Session, owner_id: int) -> list[MonthlyDraft]:
+    return list(
         db.scalars(
             select(MonthlyDraft)
             .where(
-                MonthlyDraft.owner_id == int(request.session["admin_id"]),
+                MonthlyDraft.owner_id == owner_id,
                 MonthlyDraft.status == "active",
                 MonthlyDraft.expires_at > utcnow(),
             )
             .order_by(MonthlyDraft.updated_at.desc())
         )
     )
+
+
+@router.get("")
+def draft_list(request: Request, db: Session = Depends(get_db)) -> Response:
+    owner_id = int(request.session["admin_id"])
     return render(
         request,
         "drafts.html",
         {
-            "entries": entries,
+            "entries": _active_drafts(db, owner_id),
+            "current_ledger_version": ledger_version(db),
             "keep_days": get_settings().draft_keep_days,
             "max_active": get_settings().draft_max_active,
         },
@@ -57,6 +66,10 @@ def draft_session(request: Request) -> Response:
 @router.post("/save")
 async def draft_save(request: Request, db: Session = Depends(get_db)) -> Response:
     form = await request.form(max_files=0, max_fields=MAX_REVIEW_FORM_FIELDS)
+    return await anyio.to_thread.run_sync(_draft_save_sync, request, db, form)
+
+
+def _draft_save_sync(request: Request, db: Session, form: FormData) -> Response:
     try:
         payload = payload_from_form(form)
         fork = form.get("fork") == "yes"
@@ -73,8 +86,9 @@ async def draft_save(request: Request, db: Session = Depends(get_db)) -> Respons
         return JSONResponse({"error": str(exc)}, status_code=exc.status)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         db.rollback()
+        get_logger().error("초안 API 저장 실패(%s): 변경을 롤백했습니다.", type(exc).__name__)
         return JSONResponse(
             {"error": "초안을 저장하지 못했습니다. 입력은 이 화면에 남아 있습니다."},
             status_code=500,
@@ -120,14 +134,16 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             preserved_absent_carries=payload.get("preserved_absent_carries", []),
             expected_count=payload["expected_count"],
             expected_amount=payload["expected_amount"],
-            message="저장된 입력을 복구했습니다. 현재 기준의 변경 예상을 확인한 뒤 확정하세요.",
+            notice="저장된 입력을 복구했습니다. 현재 기준의 변경 예상을 확인한 뒤 확정하세요.",
         )
     except DraftError as exc:
+        owner_id = int(request.session["admin_id"])
         return render(
             request,
             "drafts.html",
             {
-                "entries": [],
+                "entries": _active_drafts(db, owner_id),
+                "current_ledger_version": ledger_version(db),
                 "error": str(exc),
                 "keep_days": get_settings().draft_keep_days,
                 "max_active": get_settings().draft_max_active,
@@ -139,6 +155,10 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
 @router.post("/{draft_id}/delete")
 async def draft_delete(draft_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
     form = await request.form()
+    return await anyio.to_thread.run_sync(_draft_delete_sync, draft_id, request, db, form)
+
+
+def _draft_delete_sync(draft_id: str, request: Request, db: Session, form: FormData) -> Response:
     try:
         if form.get("confirm_delete") != "yes":
             raise DraftError("초안 삭제 확인이 필요합니다.")
@@ -150,11 +170,13 @@ async def draft_delete(draft_id: str, request: Request, db: Session = Depends(ge
         )
         return RedirectResponse("/drafts", status_code=303)
     except DraftError as exc:
+        owner_id = int(request.session["admin_id"])
         return render(
             request,
             "drafts.html",
             {
-                "entries": [],
+                "entries": _active_drafts(db, owner_id),
+                "current_ledger_version": ledger_version(db),
                 "error": str(exc),
                 "keep_days": get_settings().draft_keep_days,
                 "max_active": get_settings().draft_max_active,

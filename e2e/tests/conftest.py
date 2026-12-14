@@ -1,7 +1,9 @@
 import os
+import time
 
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin")
@@ -23,6 +25,21 @@ def page(browser: Browser) -> Page:
     page.on("dialog", lambda dialog: dialog.accept())
     yield page
     context.close()
+
+
+def wait_until(page: Page, expression: str, arg=None, timeout: float = 15.0) -> None:
+    """Strict CSP(unsafe-eval 금지) 하에서 Playwright 1.30 wait_for_function의 eval 오류를 피한다."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            result = page.evaluate(expression) if arg is None else page.evaluate(expression, arg)
+        except PlaywrightError:
+            result = False
+        if result:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for: {expression}")
+        page.wait_for_timeout(50)
 
 
 def login(page: Page) -> None:

@@ -1,20 +1,22 @@
 """v1.5.1의 실제 오류 칸 이동·초안 연결 검증·저장 화면 전환 회귀."""
 
-from conftest import BASE_URL, login
+from conftest import BASE_URL, login, wait_until
 from test_z_review_choices import upload
 
 
 def wait_saved(page, response):
     version = str(response.json()["draft_version"])
-    page.wait_for_function(
-        '(v) => document.querySelector("[name=draft_version]").value === v', arg=version
+    wait_until(
+        page,
+        '(v) => document.querySelector("[name=draft_version]").value === v',
+        arg=version,
     )
 
 
 def test_autosave_does_not_navigate_and_errors_focus_actual_fields(page):
     login(page)
     upload(page, "2110-01", "검토합성팀\t오류이동합성\t소방사\t100\t9801\t00009801")
-    page.wait_for_function("typeof window.pointbookDraft !== 'undefined'")
+    wait_until(page, "() => typeof window.pointbookDraft !== 'undefined'")
     events = []
     page.on(
         "framenavigated",

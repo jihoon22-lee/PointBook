@@ -2,11 +2,12 @@ import json
 import uuid
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from starlette.datastructures import FormData
 
 from app.auth import require_login
@@ -14,13 +15,21 @@ from app.db import get_db
 from app.models import AdminUser, BalanceRecord, BalanceRevision, LedgerOperation, Person
 from app.services.dates import current_month
 from app.services.identifiers import format_point_no
-from app.services.integrity import apply_repair, inspect_ledger, person_labels, repair_plan
+from app.services.integrity import (
+    IntegrityReport,
+    apply_repair,
+    inspect_ledger,
+    person_labels,
+    repair_plan,
+)
 from app.services.ledger import (
     LedgerConflict,
     LedgerPlan,
     _reason,
+    adjustment_payload,
     adjustment_plan,
     commit_plan,
+    correction_payload,
     correction_plan,
     find_replay,
     start_write,
@@ -45,6 +54,25 @@ def _fields(form: FormData) -> dict[str, str]:
     return {key: str(form.get(key, "")) for key in keys}
 
 
+def _payload(kind: str, person_id: int, values: dict[str, str]) -> dict[str, Any]:
+    if kind == "correction":
+        return correction_payload(
+            person_id=person_id,
+            month=values["month"],
+            carry=values["carry"],
+            amount=values["amount"],
+            note=values["note"],
+            reason=values["reason"],
+        )
+    return adjustment_payload(
+        person_id=person_id,
+        month=values["month"],
+        total=values["total"],
+        note=values["note"],
+        reason=values["reason"],
+    )
+
+
 def _build(db: Session, kind: str, person_id: int, values: dict[str, str]) -> LedgerPlan:
     common: dict[str, Any] = {
         "person_id": person_id,
@@ -60,7 +88,7 @@ def _build(db: Session, kind: str, person_id: int, values: dict[str, str]) -> Le
             carry=values["carry"],
             amount=values["amount"],
         )
-    return adjustment_plan(db, **common, total=values["total"])
+    return adjustment_plan(db, **common, month=values["month"], total=values["total"])
 
 
 def _person(db: Session, person_id: int) -> Person | None:
@@ -77,8 +105,9 @@ def _form(
     plan: LedgerPlan | None = None,
     error: str = "",
     status: int = 200,
+    person: Person | None = None,
 ) -> Response:
-    person = _person(db, person_id)
+    person = person if person is not None else _person(db, person_id)
     if person is None:
         return render(
             request,
@@ -209,7 +238,14 @@ def operation_detail(
 def correction_form(
     person_id: int, request: Request, month: str = "", db: Session = Depends(get_db)
 ) -> Response:
-    person = _person(db, person_id)
+    person = db.scalar(
+        select(Person)
+        .options(
+            joinedload(Person.team),
+            selectinload(Person.balances).joinedload(BalanceRecord.snapshot),
+        )
+        .where(Person.id == person_id)
+    )
     if person is None:
         return RedirectResponse("/people", status_code=303)
     records = sorted(person.balances, key=lambda r: r.snapshot.month, reverse=True)
@@ -225,7 +261,7 @@ def correction_form(
         "request_key": uuid.uuid4().hex,
         "plan_token": "",
     }
-    return _form(request, db, "correction", person_id, values)
+    return _form(request, db, "correction", person_id, values, person=person)
 
 
 @router.get("/adjust/{person_id}")
@@ -248,6 +284,12 @@ def adjustment_form(person_id: int, request: Request, db: Session = Depends(get_
 
 async def _preview(request: Request, db: Session, kind: str, person_id: int) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_preview_sync, request, db, kind, person_id, values)
+
+
+def _preview_sync(
+    request: Request, db: Session, kind: str, person_id: int, values: dict[str, str]
+) -> Response:
     try:
         plan = _build(db, kind, person_id, values)
         return _form(request, db, kind, person_id, values, plan=plan)
@@ -257,13 +299,19 @@ async def _preview(request: Request, db: Session, kind: str, person_id: int) -> 
 
 async def _apply(request: Request, db: Session, kind: str, person_id: int) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_apply_sync, request, db, kind, person_id, values)
+
+
+def _apply_sync(
+    request: Request, db: Session, kind: str, person_id: int, values: dict[str, str]
+) -> Response:
     try:
-        candidate = _build(db, kind, person_id, values)
-        replay = find_replay(db, values["request_key"], kind, candidate.payload)
+        payload = _payload(kind, person_id, values)
+        replay = find_replay(db, values["request_key"], kind, payload)
         if replay:
             return _applied(replay.result_url)
         start_write(db)
-        replay = find_replay(db, values["request_key"], kind, candidate.payload)
+        replay = find_replay(db, values["request_key"], kind, payload)
         if replay:
             db.rollback()
             return _applied(replay.result_url)
@@ -332,6 +380,7 @@ def _integrity_page(
     *,
     values: dict[str, str] | None = None,
     plan: LedgerPlan | None = None,
+    report: IntegrityReport | None = None,
     error: str = "",
     status: int = 200,
 ) -> Response:
@@ -339,7 +388,7 @@ def _integrity_page(
         request,
         "ledger_integrity.html",
         {
-            "report": inspect_ledger(db),
+            "report": report if report is not None else inspect_ledger(db),
             "plan": plan,
             "person_labels": person_labels(
                 db,
@@ -363,9 +412,18 @@ def integrity(request: Request, db: Session = Depends(get_db)) -> Response:
 @router.post("/repair/preview")
 async def repair_preview(request: Request, db: Session = Depends(get_db)) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_repair_preview_sync, request, db, values)
+
+
+def _repair_preview_sync(request: Request, db: Session, values: dict[str, str]) -> Response:
     try:
-        plan = repair_plan(db, reason=values["reason"], request_key=values["request_key"])
-        return _integrity_page(request, db, values=values, plan=plan)
+        report = inspect_ledger(db)
+        plan = repair_plan(
+            db, reason=values["reason"], request_key=values["request_key"], report=report
+        )
+        return _integrity_page(request, db, values=values, plan=plan, report=report)
+    except LedgerConflict as exc:
+        return _integrity_page(request, db, values=values, error=str(exc), status=409)
     except ValueError as exc:
         return _integrity_page(request, db, values=values, error=str(exc), status=400)
 
@@ -373,6 +431,10 @@ async def repair_preview(request: Request, db: Session = Depends(get_db)) -> Res
 @router.post("/repair/apply")
 async def repair_apply(request: Request, db: Session = Depends(get_db)) -> Response:
     values = _fields(await request.form())
+    return await anyio.to_thread.run_sync(_repair_apply_sync, request, db, values)
+
+
+def _repair_apply_sync(request: Request, db: Session, values: dict[str, str]) -> Response:
     try:
         payload: dict[str, Any] = {
             "reason": _reason(values["reason"]),

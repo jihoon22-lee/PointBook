@@ -16,16 +16,16 @@ flowchart LR
     S["FastAPI + Uvicorn<br/>app 컨테이너"]
     S --> T["Jinja2 서버 렌더링<br/>+ 바닐라 JS + CSS"]
     S --> DB[("SQLite<br/>data/pointbook.db")]
-    S --> AI["VisionProvider<br/>(Gemini · Mock)"]
+    S --> AI["VisionProvider<br/>(OpenAI · Gemini · Mock)"]
     S --> AUTH["세션 쿠키 인증<br/>(단일 관리자)"]
     DB --> STATS["stats 집계 서비스<br/>(대시보드)"]
 ```
 
 - **클라이언트**: 빌드 단계 없는 서버 렌더링 HTML + 바닐라 JS — Win7 Chrome 109·갤럭시를 목표로 검증 (실기 수용은 별도 기록)
-- **서버**: FastAPI + Uvicorn 단일 앱 컨테이너, 호스트 UID/GID로 비루트 실행, Docker Compose 자동 재시작 (`scripts/run.sh`)
-- **저장소**: 호스트 `data/`를 `/app/data`로 bind mount한 SQLite 단일 파일
-- **AI**: `VisionProvider` 인터페이스로 추상화 — Gemini 구현체 제공, 프로바이더 교체는 `AI_PROVIDER` 설정만 변경
-- **캐시**: 모든 HTML 응답에 `Cache-Control: no-store` 미들웨어 적용 (스테일 페이지 방지, 정적 파일은 캐시 유지)
+- **서버**: FastAPI + Uvicorn 단일 앱 컨테이너, 호스트 UID/GID로 비루트 실행(`cap_drop: [ALL]`, `no-new-privileges:true`), Docker Compose 자동 재시작 (`scripts/run.sh`)
+- **저장소**: 호스트 `data/`를 `/app/data`로 bind mount한 SQLite 단일 파일 (`PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=15000`)
+- **AI**: `VisionProvider` 인터페이스로 추상화 — OpenAI·Gemini·Mock 구현체 제공, `AI_PROVIDER` 설정으로 기본 선택하며 다른 쪽 키가 있으면 서비스 실패 시 자동 전환
+- **캐시·보안 헤더**: HTML 응답에 `Cache-Control: no-store`, 버전 쿼리(`?v=`) 정적 파일에 `immutable` 캐시 적용, Strict CSP(`script-src 'self'`), `Permissions-Policy`, 운영 OpenAPI/Docs 비활성화 및 스트리밍 요청 크기 한도 적용
 
 ## 2. 디렉터리 구조
 
@@ -37,42 +37,64 @@ PointBook/
 │   ├── main.py             # FastAPI 앱 생성, 라우터 등록, lifespan(DB 초기화·보안 경고)
 │   ├── config.py           # 환경설정 (pydantic-settings, .env) + 보안 경고 검사
 │   ├── db.py               # SQLAlchemy 엔진·세션, configure_database, Alembic 마이그레이션 실행
-│   ├── models.py           # ORM 모델 5종 (아래 ERD)
+│   ├── models.py           # ORM 모델 10종 (인원·팀·스냅샷·기록·관리자·원장상태·작업·정정판·보정·초안)
 │   ├── _version.py         # 버전 단일 소스 (__version__)
-│   ├── auth.py             # 세션 인증 — require_login 가드
+│   ├── auth.py             # 세션 인증 — require_login 가드, CSRF·auth_version 검증
 │   ├── logging.py          # 공통 로거 (시작·보안·확정·백업 이벤트, 민감정보 미기록)
-│   ├── template_utils.py   # Jinja2 템플릿 객체 + 금액/포인트번호 표시 필터
+│   ├── template_utils.py   # Jinja2 템플릿 객체 + 금액/포인트번호/KST 시각 표시 필터
 │   ├── routers/            # 라우터 (URL → 렌더링/리다이렉트)
-│   │   ├── auth.py         #   로그인/로그아웃 (+ 레이트리밋)
+│   │   ├── auth.py         #   로그인/로그아웃 (+ 레이트리밋·타이밍 균일화)
 │   │   ├── home.py         #   홈 (카드 메뉴)
 │   │   ├── people.py       #   인원 목록·현재 프로필 승인·상세
-│   │   ├── teams.py        #   팀 마스터 추가/삭제 + 팀 상세(소속 인원)
+│   │   ├── teams.py        #   팀 마스터 추가/색상/삭제 + 팀 상세(소속 인원)
 │   │   ├── monthly.py      #   월간 처리: 업로드(검증) → 검수 → 확정(트랜잭션+백업)
-│   │   ├── dashboard.py    #   대시보드 (월 선택)
-│   │   └── settings.py     #   설정 — 관리자 비밀번호 변경
+│   │   ├── drafts.py       #   서버 초안 목록·자동저장 API·복구·삭제
+│   │   ├── ledger.py       #   변경 이력·과거 정정·현재 잔액 보정·정합성 검사/복구
+│   │   ├── dashboard.py    #   대시보드 (월 선택·팀/개인 표·XLSX 내보내기)
+│   │   └── settings.py     #   설정 — 운영 상태·관리자 비밀번호 변경(+ 레이트리밋)
 │   ├── services/           # 도메인 로직 (라우터에서 호출)
 │   │   ├── sync.py         #   ★ 재직 상태 대조 동기화 (analyze/apply)
 │   │   ├── balance.py      #   ★ 잔액 계산 (사용 합계·총 잔액·스냅샷)
+│   │   ├── review.py       #   월간 검수·자동/수동 연결·SQL 집계 지문·승인 토큰
+│   │   ├── request_profiles.py # 요청서 프로필 차이 비교·선택 상태 관리
+│   │   ├── absent_carries.py # 비재직 이월 서명 바인딩·보존 목록 관리
+│   │   ├── carry_inputs.py #   이월 입력 상태(미입력/완료/오류) 계산
+│   │   ├── drafts.py       #   서버 초안 저장·버전·만료 정리
+│   │   ├── ledger.py       #   정정·보정 서명 계획(LedgerPlan)·멱등성·커밋
+│   │   ├── profiles.py     #   개별 인원 등록·프로필 수정 승인 계획
+│   │   ├── observations.py #   월간 기록·별도 보정 통합 관측 조회
+│   │   ├── integrity.py    #   읽기 전용 장부 정합성 검사·계산 필드 복구
+│   │   ├── history.py      #   불변 BalanceRevision 기록·당시 상태 해석
+│   │   ├── tenure.py       #   장부 근거 기반 재직 기간 계산
 │   │   ├── stats.py        #   대시보드 집계 (월/팀/개인/추이, eager loading)
 │   │   ├── teams.py        #   팀 자동 생성 (get_or_create_team)
-│   │   ├── parsing.py      #   붙여넣기 텍스트 파싱
+│   │   ├── parsing.py      #   붙여넣기 텍스트 파싱 (v1/v2 헤더·위치 기반)
+│   │   ├── xlsx.py         #   표준 Excel v2/v1 양식 검증·읽기 및 보고서 생성
 │   │   ├── vision.py       #   원표·독립 이름 재판독 실행, 시간/동시성 경계
 │   │   ├── paired_images.py#   두 사진의 개인번호 보완과 받침 차이 후보
+│   │   ├── roster_recovery.py # 저장된 사진 초안 명단 재대조
 │   │   ├── name_checks.py  #   비이름 근거에 따른 이름 대조·원문 보존
 │   │   ├── import_notes.py #   문서 단위 대조 안내·원문의 초안 호환
-│   │   ├── excel_import.py #   엑셀 이관 (openpyxl)
+│   │   ├── excel_import.py #   기존 엑셀 최초 이관 (openpyxl)
 │   │   ├── ledger_import.py#   누적 장부 파싱·검증·트랜잭션 이관
+│   │   ├── operations.py   #   운영 상태·복구 검증 메타 조회
 │   │   ├── identifiers.py  #   8자리 포인트번호 정규화·표시
-│   │   ├── dates.py        #   KST 시간대 current_month
-│   │   ├── backup.py       #   DB 자동 백업 + 보관 개수 제한
-│   │   └── rate_limit.py   #   로그인 브루트포스 방지 (인메모리)
+│   │   ├── validation.py   #   금액·문자열 범위 검증
+│   │   ├── dates.py        #   KST 시간대 current_month·월 형식 검증
+│   │   ├── backup.py       #   DB 자동 백업·매니페스트 SHA-256 검증·보관 정리
+│   │   └── rate_limit.py   #   로그인·비밀번호 변경 브루트포스 방지 (인메모리)
 │   ├── ai/                 # 요청서 사진 인식
 │   │   ├── base.py         #   VisionProvider 인터페이스
+│   │   ├── openai.py       #   OpenAI 구현체 (REST, OPENAI_MODEL)
 │   │   ├── gemini.py       #   Gemini 구현체 (REST, GEMINI_MODEL)
+│   │   ├── fallback.py     #   서비스 실패 시 대체 제공자 자동 전환
+│   │   ├── http.py         #   공용 HTTP 재시도·남은 시간 예산 경계
+│   │   ├── images.py       #   이미지 형식·크기·JPEG 종료 위치 검증
+│   │   ├── rows.py         #   AI JSON 응답→RawRequestRow 정규화
 │   │   ├── mock.py         #   Mock 구현체 (MOCK_TABLE_JSON)
-│   │   └── factory.py      #   AI_PROVIDER 설정으로 선택 (mock|gemini)
-│   ├── templates/          # Jinja2 템플릿 (base/people/teams/monthly/review/settings/...)
-│   └── static/             # css/style.css, js/(dashboard.js, chart.umd.min.js), fonts/
+│   │   └── factory.py      #   AI_PROVIDER 설정으로 선택 (openai|gemini|mock)
+│   ├── templates/          # Jinja2 템플릿 (base/people/teams/monthly/review/drafts/ledger/settings/...)
+│   └── static/             # css/style.css, js/(confirm/dashboard/drafts/money-input/monthly-upload/review/review-header/teams/chart.umd.min.js), fonts/
 ├── migrations/             # Alembic 마이그레이션 (env.py + versions/)
 ├── alembic.ini             # Alembic 설정 (DB URL은 env.py가 app 설정에서 주입)
 ├── scripts/
@@ -140,7 +162,12 @@ erDiagram
 | `people` | 일반 인원·공용 계정. **고유값 = `point_no`**. 공용은 `personal_no=NULL`, 항상 active |
 | `monthly_snapshots` | 월간 처리 단위. `month`(YYYY-MM) 중복 불가 |
 | `balance_records` | 인원×월별 잔액 기록. `(snapshot_id, person_id)` 유일 |
-| `admin_users` | 관리자 계정 (werkzeug 해시) |
+| `admin_users` | 관리자 계정 (werkzeug 해시, `auth_version` 세션 무효화) |
+| `ledger_state` | 전역 단조 증가 장부 버전(`id=1`) 및 소유권 메타 |
+| `ledger_operations` | 불변 감사 원장 (`monthly`/`correction`/`adjustment`/`profile`/`team`/`repair`, 멱등성 키) |
+| `balance_revisions` | 불변 월별 기록 원본·정정판 이력 |
+| `balance_adjustments` | 불변 현재 확인 잔액·개별 신규 등록 별도 관측 |
+| `monthly_drafts` | 관리자 소유 서버 초안 (안정 행 ID·원문·버전·보관 기한) |
 
 ## 4. 핵심 도메인 로직
 
@@ -502,3 +529,21 @@ Gemini는 각 원사진으로 이름을 독립 재판독하며 첫 인식 이름
 경로(`/monthly/upload`, `/monthly/start`)는 토큰 검사·라우터·요청 한도가 같은 파일 2개 한도를 공유한다.
 대시보드는 같은 정정판의 전체 관측을 한 번 읽어 보고서(선택 월)와 추이에 나눠 쓰며, 요약만 쓰는
 추이는 정렬·팀 집계를 생략한다. 스키마·Excel 열 계약은 변경하지 않는다.
+
+## v1.8.2 품질·성능·보안 정비
+
+- **성능·동시성**: `async def` 라우터의 동기 DB·백업·검수 호출을 `anyio.to_thread.run_sync`로
+  오프로드하고 `vision.py` 이미지 정규화를 `asyncio.to_thread`로 분리해 이벤트 루프 차단을 해소했다.
+  `backup._prune()`은 보관 한도 이하일 때 단락 종료하고 정리 시 매니페스트·소유권·SHA-256만
+  검증한다(복원 검증은 전체 SQLite 무결성 유지). `review.database_fingerprint`는 월별 SQL 집계로
+  행 전송량을 줄였고, `observations.py`·`stats.py`는 `person_ids` SQL 푸시다운과 사전 조회
+  재사용으로 대규모(1,000명×24개월) 검수·대시보드 응답을 개선했다.
+- **보안·웹 경계**: Strict CSP(`script-src 'self'`, 인라인 이벤트 제거), 운영 OpenAPI/Docs
+  비활성화, 스트리밍 본문 크기 검증(`RequestSizeLimitMiddleware`, 인증 폼 64KB 한도),
+  XLSX 압축 해제 스트리밍 한도·공식 인젝션 방어(`quotePrefix`)·가져오기/내보내기 슬롯 분리,
+  `/settings` 비밀번호 변경 레이트리밋, 로그인 타이밍 균일화, 컨테이너 `cap_drop: [ALL]` 및
+  `no-new-privileges:true`를 적용했다.
+- **도메인·UI·접근성**: 프로필 수동 재편집 선택 복원, Excel v1 10열 복사-붙여넣기 및 헤더 순서 변경
+  호환, 두 사진 이름 재확인 예산 분리, 정정·보정 멱등성 선검사, CRLF/CR 공지 정규화, 검수 화면
+  Enter/IME/초안 잠금 안정화, WCAG AA 배지·푸터 대비·포커스 링·ARIA 속성을 보강했다.
+  고복잡도 함수를 분해(McCabe ≤ 15)하고 프로덕션 `assert`를 제거했다. DB 스키마와 업무 불변식은 유지한다.

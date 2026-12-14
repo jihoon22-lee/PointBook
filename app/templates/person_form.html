@@ -2,7 +2,7 @@
 {% block title %}{{ '인원 수정' if person else '인원 추가' }} - PointBook{% endblock %}
 {% block content %}
 <h1>{{ '인원 수정' if person else '인원 추가' }}</h1>
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
 
 <div class="card">
   <form method="post" action="{{ '/people/%d/edit' % person.id if person else '/people/new' }}">

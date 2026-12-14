@@ -33,6 +33,7 @@ from app.routers import teams as teams_router
 from app.services.drafts import clean_expired, cleanup_loop
 from app.services.rate_limit import login_limiter
 from app.services.vision import shutdown_vision
+from app.services.xlsx import shutdown_xlsx
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -62,26 +63,48 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cleanup_task = asyncio.create_task(cleanup_loop())
         yield
     finally:
-        if cleanup_task is not None:
-            cleanup_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cleanup_task
-        shutdown_vision()
-        db_module.engine.dispose()
+        try:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
+        finally:
+            try:
+                shutdown_vision()
+            finally:
+                try:
+                    shutdown_xlsx()
+                finally:
+                    db_module.engine.dispose()
 
 
+KIB = 1024
 MIB = 1024 * 1024
 DEFAULT_BODY_LIMIT = 20 * MIB
+AUTH_BODY_LIMIT = 64 * KIB
+AUTH_FORM_PATHS = ("/login", "/settings")
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    ),
 }
+
+
+class _PayloadTooLarge(Exception):
+    pass
 
 
 def _too_large_response(scope: Scope, limit: int) -> Response:
     """브라우저 폼에는 스크립트 없는 안내 화면, 스크립트 요청에는 JSON 오류를 준다."""
     headers = {"Cache-Control": "no-store", **SECURITY_HEADERS}
+    if get_settings().cookie_secure:
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     accept = next(
         (value.decode("latin-1") for key, value in scope["headers"] if key == b"accept"), ""
     )
@@ -89,6 +112,9 @@ def _too_large_response(scope: Scope, limit: int) -> Response:
         each = get_settings().max_upload_mb
         message = f"요청서 사진과 개인번호 명단 사진은 각각 최대 {each}MB까지 올릴 수 있습니다."
         back = "/monthly"
+    elif limit < MIB:
+        message = f"요청 본문이 너무 큽니다. (최대 {limit // KIB}KB)"
+        back = "/"
     else:
         message = f"요청 본문이 너무 큽니다. (최대 {limit // MIB}MB)"
         back = "/"
@@ -107,7 +133,7 @@ def _too_large_response(scope: Scope, limit: int) -> Response:
 
 
 class RequestSizeLimitMiddleware:
-    """Bound the complete request before multipart/form parsing, including chunked uploads."""
+    """스트리밍 바이트 카운터로 요청 본문을 제한한다(메모리 중복 버퍼링 방지, chunked 포함)."""
 
     def __init__(
         self,
@@ -119,41 +145,100 @@ class RequestSizeLimitMiddleware:
         self.default_limit = default_limit
         self.path_limits = path_limits or {}
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
-            await self.app(scope, receive, send)
-            return
-        limit = self.path_limits.get(scope["path"], self.default_limit)
-        chunks: list[bytes] = []
+    async def _stream_bounded(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
         size = 0
+        exceeded = False
+        response_started = False
+
+        async def bounded_receive() -> Message:
+            nonlocal size, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    exceeded = True
+                    raise _PayloadTooLarge
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if exceeded:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, tracked_send)
+        except* _PayloadTooLarge:
+            exceeded = True
+        if exceeded and not response_started:
+            await _too_large_response(scope, limit)(scope, receive, send)
+
+    async def _buffer_chunked(self, scope: Scope, receive: Receive, send: Send, limit: int) -> None:
+        # Content-Length 없는 chunked 요청은 단일 bytearray로 한도만 확인해 CSRF 전 413을 보장한다.
+        buffer = bytearray()
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
                 return
             body = message.get("body", b"")
-            size += len(body)
-            if size > limit:
+            if len(buffer) + len(body) > limit:
                 await _too_large_response(scope, limit)(scope, receive, send)
                 return
-            chunks.append(body)
+            buffer.extend(body)
             if not message.get("more_body", False):
                 break
         delivered = False
 
-        async def bounded_receive() -> Message:
+        async def replayed_receive() -> Message:
             nonlocal delivered
             if delivered:
                 return await receive()
             delivered = True
-            return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+            return {"type": "http.request", "body": bytes(buffer), "more_body": False}
 
-        await self.app(scope, bounded_receive, send)
+        await self.app(scope, replayed_receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
+            await self.app(scope, receive, send)
+            return
+        limit = self.path_limits.get(scope["path"], self.default_limit)
+        content_length = next(
+            (value for key, value in scope["headers"] if key == b"content-length"), None
+        )
+        if content_length is not None:
+            try:
+                declared = int(content_length.decode("ascii").strip())
+            except ValueError:
+                declared = -1
+            if declared > limit:
+                await _too_large_response(scope, limit)(scope, receive, send)
+                return
+            if declared >= 0:
+                await self._stream_bounded(scope, receive, send, limit)
+                return
+        await self._buffer_chunked(scope, receive, send, limit)
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="PointBook", lifespan=lifespan, dependencies=[Depends(verify_csrf)])
+    app = FastAPI(
+        title="PointBook",
+        lifespan=lifespan,
+        dependencies=[Depends(verify_csrf)],
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     expected_revision = ScriptDirectory.from_config(db_module._alembic_config()).get_current_head()
+    legacy_browser_html = (BASE_DIR / "templates" / "legacy_browser.html").read_text(
+        encoding="utf-8"
+    )
+    response_headers = dict(SECURITY_HEADERS)
+    if settings.cookie_secure:
+        response_headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
     @app.get("/health", include_in_schema=False)
     def health() -> JSONResponse:
@@ -173,21 +258,28 @@ def create_app() -> FastAPI:
         user_agent = request.headers.get("user-agent", "")
         if ("Trident/" in user_agent or "MSIE " in user_agent) and request.url.path != "/health":
             return HTMLResponse(
-                (BASE_DIR / "templates" / "legacy_browser.html").read_text(),
+                legacy_browser_html,
                 status_code=426,
-                headers={"Cache-Control": "no-store", **SECURITY_HEADERS},
+                headers={"Cache-Control": "no-store", **response_headers},
             )
         response: Response = await call_next(request)
-        if not request.url.path.startswith("/static"):
+        if request.url.path.startswith("/static"):
+            if request.query_params.get("v"):
+                response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        else:
             response.headers["Cache-Control"] = "no-store"
-        response.headers.update(SECURITY_HEADERS)
+        response.headers.update(response_headers)
         return response
 
     # 월간 업로드는 두 파일을 받으므로 파일별 한도의 두 배와 폼 여유분을 허용한다.
     upload_limit = max(DEFAULT_BODY_LIMIT, (2 * settings.max_upload_mb + 1) * MIB)
+    path_limits = {
+        **dict.fromkeys(UPLOAD_FORM_PATHS, upload_limit),
+        **dict.fromkeys(AUTH_FORM_PATHS, AUTH_BODY_LIMIT),
+    }
     app.add_middleware(
         RequestSizeLimitMiddleware,
-        path_limits=dict.fromkeys(UPLOAD_FORM_PATHS, upload_limit),
+        path_limits=path_limits,
     )
     app.add_middleware(
         SessionMiddleware,

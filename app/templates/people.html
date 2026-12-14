@@ -18,18 +18,18 @@
   <form method="get" action="/people" class="toolbar">
     <input type="hidden" name="sort" value="{{ sort }}">
     <input type="hidden" name="dir" value="{{ direction }}">
-    <select name="status" onchange="this.form.submit()">
+    <select name="status" aria-label="재직 상태" data-auto-submit="yes">
       <option value="" {% if status == '' %}selected{% endif %}>전체 상태</option>
       <option value="active" {% if status == 'active' %}selected{% endif %}>재직</option>
       <option value="inactive" {% if status == 'inactive' %}selected{% endif %}>비재직</option>
     </select>
-    <select name="team_id" onchange="this.form.submit()">
+    <select name="team_id" aria-label="소속 팀" data-auto-submit="yes">
       <option value="">전체 팀</option>
       {% for team in teams %}
       <option value="{{ team.id }}" {% if team_id == team.id %}selected{% endif %}>{{ team.name }}</option>
       {% endfor %}
     </select>
-    <input type="text" name="q" value="{{ q }}" placeholder="이름·개인번호·포인트번호 검색">
+    <input type="text" name="q" value="{{ q }}" aria-label="인원 검색" placeholder="이름·개인번호·포인트번호 검색">
     <button type="submit" class="btn">검색</button>
   </form>
   <div class="spacer"></div>

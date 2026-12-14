@@ -3,8 +3,8 @@
 {% block content %}
 <h1>설정</h1>
 
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if message %}<p class="alert alert-success">{{ message }}</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if message %}<p class="alert alert-success" role="status">{{ message }}</p>{% endif %}
 
 {% if operations %}<div class="card">
   <h2>운영 상태</h2>

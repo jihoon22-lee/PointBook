@@ -112,13 +112,13 @@ def main() -> None:
         page.fill('textarea[name="pasted"]', "1팀\t김소방\t소방경\t50000\t101\t00000101")
         page.click('.card button[type="submit"]')
         page.wait_for_selector("text=요청서 검수")
-        placeholder = page.get_attribute('input[name="carry_0"]', "placeholder")
+        reference_text = page.locator("#carry-help-0 .carry-reference").inner_text()
         verify(
             "검수 화면",
             [
                 (
                     "직전 잔액 안내 표시",
-                    lambda: bool(placeholder) and all(c.isdigit() or c == "," for c in placeholder),
+                    lambda: "직전 총 잔액:" in reference_text and "원" in reference_text,
                 )
             ],
         )

@@ -7,7 +7,7 @@
   <div class="table-wrap"><table><thead><tr><th>대상 월</th><th>항목</th><th>전</th><th>후</th></tr></thead><tbody>
   {% for change in plan.changes %}
     {% for field,label in [('carry_balance','이월 잔액'),('amount','충전액'),('usage','순사용'),('total','총잔액'),('note','비고')] %}
-    <tr><td>{{ change.after.month }}{% if person_labels %} · {{ person_labels.get(change.person_id, '') }}{% endif %}</td><td>{{ label }}</td><td>{% if change.before %}{{ change.before[field]|number_format if field != 'note' else change.before[field] }}{% else %}새 관측{% endif %}</td><td>{{ change.after[field]|number_format if field != 'note' else change.after[field] }}</td></tr>
+    <tr><td>{{ change.after.month }}{% if person_labels %} · {{ person_labels.get(change.person_id, '') }}{% endif %}</td><td>{{ label }}</td><td{% if field == 'note' %} class="note-text"{% endif %}>{% if change.before %}{{ change.before[field]|number_format if field != 'note' else change.before[field] }}{% else %}새 관측{% endif %}</td><td{% if field == 'note' %} class="note-text"{% endif %}>{{ change.after[field]|number_format if field != 'note' else change.after[field] }}</td></tr>
     {% endfor %}
   {% endfor %}
   </tbody></table></div>

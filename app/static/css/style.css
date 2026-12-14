@@ -47,6 +47,11 @@ body {
 }
 a { color: var(--primary); text-decoration: none; }
 a:hover { text-decoration: underline; }
+a:focus-visible, .btn:focus-visible, .btn-link:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.nav a:focus-visible, .nav .btn-link:focus-visible { outline-color: #93c5fd; }
 h1 { font-size: 1.45rem; margin: 0 0 4px; font-weight: 700; letter-spacing: -0.01em; }
 h2 { font-size: 1.05rem; margin: 0 0 12px; font-weight: 600; }
 .muted { color: var(--muted); }
@@ -200,7 +205,7 @@ textarea {
 }
 textarea { min-height: auto; }
 input:focus, select:focus, textarea:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
 }
@@ -259,12 +264,13 @@ tbody tr:hover td { background: #f8fafc; }
   padding: 3px 10px;
   border-radius: 999px;
   font-size: 0.82rem;
+  background: #475569;
   color: #fff;
   white-space: nowrap;
   font-weight: 500;
 }
-.badge-active { background: var(--success); }
-.badge-inactive { background: #9aa3ad; }
+.badge-active { background: #15803d; }
+.badge-inactive { background: #525c68; }
 
 /* ---------- 툴바/요약 ---------- */
 .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
@@ -328,7 +334,7 @@ tbody tr:hover td { background: #f8fafc; }
 .color-picker::-webkit-color-swatch-wrapper { padding: 0; }
 .color-picker::-webkit-color-swatch { border: 0; border-radius: 6px; }
 .color-picker:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
 }
@@ -359,6 +365,7 @@ code { font-family: ui-monospace, Consolas, monospace; font-size: 0.85rem; }
 body:has(.login-wrap) { background: linear-gradient(160deg, var(--navy) 0%, #1e3a5f 55%, var(--primary-dark) 100%); }
 body:has(.login-wrap) .login-wrap h1 { color: #fff; }
 body:has(.login-wrap) .login-wrap .muted { color: #cbd5e1; }
+body:has(.login-wrap) .footer { color: #cbd5e1; }
 
 /* ---------- 푸터 ---------- */
 .footer {
@@ -390,6 +397,7 @@ body:has(.login-wrap) .login-wrap .muted { color: #cbd5e1; }
   .nav a { flex: 0 0 auto; white-space: nowrap; padding: 7px 10px; }
   .nav .inline-form { flex: 0 0 auto; }
   .nav .btn-link { white-space: nowrap; }
+  .btn-sm { min-height: 36px; padding: 7px 12px; }
 }
 
 /* 월간 검수: 집중 입력과 스크롤 중 행 식별 */

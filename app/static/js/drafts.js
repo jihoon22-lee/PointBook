@@ -18,6 +18,12 @@
     status.className = failed ? 'alert alert-error' : 'muted';
     if (failed && window.pointbookReviewFeedback) window.pointbookReviewFeedback.show(text, document.getElementById('draft-save'));
   }
+  function userError(text, needsLogin) {
+    var err = new Error(text);
+    err.userMessage = true;
+    err.needsLogin = !!needsLogin;
+    return err;
+  }
   function save(fork) {
     if (pending) return pending.then(function () { return save(fork); });
     window.clearTimeout(timer);
@@ -30,12 +36,12 @@
         if (response.redirected || response.status === 401 || response.status === 403) {
           login.hidden = false;
           paused = true;
-          throw new Error('로그인이 만료되었습니다. 이 화면을 유지한 채 새 탭에서 로그인하고 지금 저장을 누르세요.');
+          throw userError('로그인이 만료되었습니다. 이 화면을 유지한 채 새 탭에서 로그인하고 지금 저장을 누르세요.', true);
         }
         return response.json().then(function (value) {
           if (!response.ok) {
             if (response.status === 409 || response.status === 410) paused = true;
-            throw new Error(value.error || '초안을 저장하지 못했습니다.');
+            throw userError(value.error || '초안을 저장하지 못했습니다.', false);
           }
           ['draft_id', 'draft_version', 'request_key'].forEach(function (name) { field(name).value = value[name]; });
           canonicalURL();
@@ -47,7 +53,10 @@
       }).catch(function (error) {
         dirty = true;
         paused = true;
-        message(error.message || '연결이 끊겨 저장하지 못했습니다. 입력은 이 화면에 남아 있습니다.', true);
+        var text = (error && error.userMessage)
+          ? error.message
+          : '연결이 끊겨 저장하지 못했습니다. 입력은 이 화면에 남아 있습니다.';
+        message(text, true);
         throw error;
       }).finally(function () {
         pending = null;
@@ -73,30 +82,63 @@
     if (event.target.classList.contains('row-del')) { dirty = true; schedule(); }
   });
   document.getElementById('add-row').addEventListener('click', function () { dirty = true; schedule(); });
+  function setSubmittingButtons(disabled, isConfirm) {
+    var submitButtons = form.querySelectorAll('button[type="submit"], #draft-save, #draft-fork');
+    for (var i = 0; i < submitButtons.length; i++) submitButtons[i].disabled = disabled;
+    var confirmButton = form.querySelector('.confirm-monthly');
+    if (confirmButton) {
+      if (disabled && isConfirm) confirmButton.textContent = '확정 중…';
+      else if (!disabled) {
+        confirmButton.disabled = !field('review_token').value;
+        confirmButton.textContent = '확정 · 동기화';
+        if (window.pointbookReviewInputs) window.pointbookReviewInputs.summary();
+      }
+    }
+  }
   function manual(fork) {
+    if (submitting) return;
     if (fork && !window.confirm('현재 화면의 입력으로 별도 초안을 만들까요? 기존 서버 초안은 보존됩니다.')) return;
     fetch('/drafts/session', {credentials: 'same-origin', cache: 'no-store'}).then(function (response) {
-      if (response.redirected || !response.ok) throw new Error('새 탭에서 다시 로그인한 뒤 저장하세요.');
+      if (response.redirected || !response.ok) throw userError('새 탭에서 다시 로그인한 뒤 저장하세요.', true);
       return response.json();
     }).then(function (value) {
       field('csrf_token').value = value.csrf_token;
       paused = false;
       return save(fork);
-    }).catch(function (error) { paused = true; login.hidden = false; message(error.message, true); });
+    }).catch(function (error) {
+      paused = true;
+      if (error && error.needsLogin) login.hidden = false;
+      var text = (error && error.userMessage)
+        ? error.message
+        : '연결이 끊겨 저장하지 못했습니다. 입력은 이 화면에 남아 있습니다.';
+      message(text, true);
+    });
   }
   document.getElementById('draft-save').addEventListener('click', function () { manual(false); });
   document.getElementById('draft-fork').addEventListener('click', function () { manual(true); });
   window.addEventListener('beforeunload', function (event) {
     if (!submitting && (dirty || pending)) { event.preventDefault(); event.returnValue = ''; }
   });
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted && submitting) {
+      submitting = false;
+      setSubmittingButtons(false, false);
+    }
+  });
   window.pointbookDraft = {
+    isPaused: function () { return paused; },
     submit: function (button) {
       if (submitting) return;
       if (paused) { message('저장 충돌이나 로그인 만료를 해결한 뒤 진행하세요. 입력은 보존되어 있습니다.', true); return; }
       submitting = true;
       window.clearTimeout(timer);
-      Promise.resolve(pending).then(function () { return save(false); }).then(function () {
-        form.action = button && button.getAttribute('formaction') || '/monthly/confirm';
+      var targetAction = button && button.getAttribute('formaction') || '/monthly/confirm';
+      setSubmittingButtons(true, targetAction === '/monthly/confirm');
+      var syncDraft = (dirty || pending)
+        ? Promise.resolve(pending).then(function () { return dirty ? save(false) : null; })
+        : Promise.resolve();
+      syncDraft.then(function () {
+        form.action = targetAction;
         // form.submit()은 클릭한 버튼의 name/value를 전송하지 않는다.
         var previousAction = form.querySelector('input[data-submit-action]');
         if (previousAction) previousAction.parentNode.removeChild(previousAction);
@@ -106,15 +148,10 @@
           actionField.setAttribute('data-submit-action', 'yes'); form.appendChild(actionField);
         }
         if (window.pointbookReviewView) window.pointbookReviewView.capture(button);
-        var submitButtons = form.querySelectorAll('button[type="submit"]');
-        for (var i = 0; i < submitButtons.length; i++) submitButtons[i].disabled = true;
         form.submit();
       }).catch(function () {
         submitting = false;
-        var confirmButton = form.querySelector('.confirm-monthly');
-        confirmButton.disabled = !field('review_token').value;
-        if (window.pointbookReviewInputs) window.pointbookReviewInputs.summary();
-        confirmButton.textContent = '확정 · 동기화';
+        setSubmittingButtons(false, false);
       });
     }
   };

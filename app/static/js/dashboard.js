@@ -40,8 +40,12 @@
 
     function cellValue(row, key) {
       var idx = headerIndex[key];
-      var text = row.cells[idx].textContent.trim().replace(/[,\s원명]/g, '');
-      if (key === 'name' || key === 'team') return row.cells[idx].textContent.trim();
+      var cell = row.cells[idx];
+      if (key === 'name' || key === 'team') {
+        var explicit = cell.getAttribute('data-sort-value');
+        return explicit !== null ? explicit : cell.textContent.trim();
+      }
+      var text = cell.textContent.trim().replace(/[,\s원명]/g, '');
       var num = parseInt(text, 10);
       return isNaN(num) ? -Infinity : num;
     }
@@ -70,7 +74,9 @@
           var va = cellValue(a, key);
           var vb = cellValue(b, key);
           if (va === vb) return 0;
-          var r = va < vb ? -1 : 1;
+          var r = (typeof va === 'string' && typeof vb === 'string')
+            ? va.localeCompare(vb, 'ko')
+            : (va < vb ? -1 : 1);
           return state.desc ? -r : r;
         });
         rows.forEach(function (tr) { tbody.appendChild(tr); });

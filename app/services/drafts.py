@@ -18,6 +18,7 @@ from app.services.absent_carries import (
     preserved_from_form,
     reconcile,
 )
+from app.services.import_notes import normalize_notice
 from app.services.ledger import ledger_version, start_write, validate_request_key
 from app.services.parsing import MAX_REQUEST_ROWS, RawRequestRow, stored_row
 from app.services.review import (
@@ -69,7 +70,7 @@ def draft_payload(
         "expected_amount": expected_amount,
         "source": source,
         "review_token": review_token,
-        "import_notice": import_notice,
+        "import_notice": normalize_notice(import_notice),
     }
     if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_DRAFT_BYTES:
         raise DraftError(
@@ -300,8 +301,14 @@ def _save_draft(
                 owner_id=owner_id,
                 request_key=request_key,
                 version=1,
+                month=payload["month"],
                 status="active",
+                payload_json=encoded,
+                review_state="incomplete",
+                base_version=0,
                 result_url="",
+                updated_at=utcnow(),
+                expires_at=utcnow(),
             )
             db.add(draft)
         _carries, errors = (
@@ -396,8 +403,13 @@ def clean_expired() -> None:
     from app import db as db_module
 
     with db_module.SessionLocal() as db:
-        _prune_expired(db)
-        db.commit()
+        try:
+            start_write(db)
+            _prune_expired(db)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
 
 
 async def cleanup_loop() -> None:
@@ -412,7 +424,12 @@ async def cleanup_loop() -> None:
         try:
             await asyncio.shield(worker)
         except asyncio.CancelledError:
-            await worker
+            try:
+                await worker
+            except Exception as exc:  # noqa: BLE001
+                get_logger().warning("종료 중 만료 초안 정리 실패(%s).", type(exc).__name__)
             raise
-        except Exception:  # noqa: BLE001
-            get_logger().warning("만료 초안 정리에 실패했습니다. 다음 주기에 재시도합니다.")
+        except Exception as exc:  # noqa: BLE001
+            get_logger().warning(
+                "만료 초안 정리에 실패했습니다(%s). 다음 주기에 재시도합니다.", type(exc).__name__
+            )

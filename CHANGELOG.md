@@ -4,6 +4,33 @@
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-14
+
+### 수정
+
+- 브라우저 히든 필드의 CRLF(`\r\n`) 전송으로 멀티라인 사진 대조 안내(`import_notice`)·행 경고(`source_warning`)가 포함된 월간 검수가 409 오류나 `needs_review` 상태로 강등되던 문제 수정.
+- 기본 `.badge` 배경색 누락으로 검수 화면(신규·복귀·재직 유지 배지)과 대시보드(`공용` 배지)가 흰 배경 위 흰 글씨로 보이지 않던 문제 수정.
+- 월간 검수에서 기존 프로필 차이 중 현재 값을 선택한 뒤 원래 요청서 값으로 다시 수동 편집하면 변경이 조용히 되돌아가던 문제 수정.
+- 제목 포함 붙여넣기에서 `포인트번호` 열이 포함된 Excel v1 10열 복사-붙여넣기 및 열 순서 변경 시 파싱 오류 수정.
+- 두 사진 입력의 이름 재확인 시간 예산을 사진별 경과 시간 기준으로 분리하고, OpenAI·Gemini API 키의 앞뒤 공백을 정리하도록 수정.
+- 장부 정정·현재 잔액 보정 적용 시 멱등성 재전송(`find_replay`)을 계획 재계산보다 먼저 확인해 월이 바뀐 뒤 재전송 및 중복 계산 오류 수정.
+- 검수 화면에서 비이월 입력칸 Enter 키가 `명단 다시 대조`로 제출되던 문제, 행 재정렬 순서 유실, `행 추가` 시 필터 미초기화, 인원 연결 선택 시 토큰 소거, Android 한글 IME 입력 시 금액 쉼표 처리 오류 수정.
+- 자동저장 중 버튼 중복 클릭·만료/네트워크 오류 한글 안내·뒤로가기(`pageshow`) 상태 복원 보강.
+
+### 보안·인프라
+
+- `filelock`을 `4.2.10` → `4.5.3`으로 갱신해 알려진 의존성 취약점 30건을 0건으로 해소하고 CI Python 잡에 `uv sync --locked` 적용.
+- Strict CSP(`script-src 'self'`, 템플릿 인라인 `onchange` 제거), `Permissions-Policy`, 조건부 HSTS(`COOKIE_SECURE=true`), 운영 OpenAPI/Docs(`/openapi.json`, `/docs`, `/redoc`) 비활성화, 스트리밍 본문 크기 검증(`RequestSizeLimitMiddleware`, `/login`·`/settings` 64KB 한도) 적용.
+- XLSX 검증에 스트리밍 압축 해제 크기 확인(위조 `ZipInfo.file_size` 차단), 대소문자 무관 매크로·외부 관계 차단, `xl/_rels/workbook.xml.rels` 경로 해석, 수식 인젝션 방어(`quotePrefix`), 가져오기/내보내기 실행 슬롯 분리를 적용.
+- `/settings` 비밀번호 변경 레이트리밋, 공백 비밀번호 거부, 로그인 타이밍 균일화, 인원 검색 `LIKE` 와일드카드 이스케이프, Docker Compose `cap_drop: [ALL]`·`no-new-privileges:true` 및 루트 UID/GID 거부 적용.
+
+### 성능·품질·접근성
+
+- `backup._prune()`이 보관 한도 이하일 때 즉시 종료하고 정리 시 매니페스트·소유권·SHA-256만 검증하도록 최적화(복원 시 전체 SQLite 무결성 검증 유지), `async def` 핸들러의 동기 DB·백업·이미지 정규화를 워커 스레드로 오프로드.
+- `database_fingerprint` SQL 월별 집계, `observations.py` `person_ids` 푸시다운 및 `LAG()` 생략, `stats.py` 사전 조회 재사용으로 대규모(1,000명×24개월) 월간 검수(4.56s → 0.76s)·대시보드(쿼리 9 → 7회) 성능 개선.
+- 고복잡도 함수 분해(전 파일 McCabe 복잡도 ≤ 15), 프로덕션 `assert` 제거, 배지·로그인 푸터 WCAG AA 대비·포커스 링·ARIA 속성(`aria-label`, `aria-current`, `role="alert"`/`"status"`) 보강.
+- DB 스키마·식별자·재직 전환·잔액 계산·Excel 열 계약은 기존과 동일하게 유지.
+
 ## [1.8.1] - 2026-12-04
 
 ### 수정

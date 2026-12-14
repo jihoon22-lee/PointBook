@@ -4,7 +4,7 @@ import io
 import zipfile
 from xml.etree import ElementTree as ET
 
-from conftest import BASE_URL, choose_incoming_profiles, login
+from conftest import BASE_URL, choose_incoming_profiles, login, wait_until
 
 MULTILINE_NOTE = "\n=문자열 <비고>\n둘째 줄\n"
 
@@ -77,8 +77,9 @@ def test_standard_excel_and_report_download(page):
     assert note.input_value() == MULTILINE_NOTE
     edited_note = MULTILINE_NOTE + "추가 확인"
     note.fill(edited_note)
-    page.wait_for_function(
-        "document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0"
+    wait_until(
+        page,
+        "() => document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0",
     )
     page.reload()
     assert page.input_value('[name="note_0"]') == edited_note
@@ -204,8 +205,9 @@ def test_thirty_three_numberless_rows_link_without_manual_selection(page):
     for carry in page.locator('input[name^="carry_"]').all():
         carry.fill("80")
     page.click("#draft-save")
-    page.wait_for_function(
-        "document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0"
+    wait_until(
+        page,
+        "() => document.getElementById('draft-status').textContent.indexOf('저장 완료') >= 0",
     )
     page.reload()
     assert page.locator("#rows tbody > tr").count() == 33

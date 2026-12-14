@@ -196,10 +196,7 @@ def apply_profile(
     if backup_database() is None:
         raise ValueError("변경 전 검증 백업을 만들 수 없습니다. 백업 상태를 확인하세요.")
     after = plan.changes[0]["after"]
-    person = (
-        db.get(Person, plan.payload["person_id"]) if plan.payload["person_id"] is not None else None
-    )
-    creating = person is None
+    creating = plan.payload["person_id"] is None
     if creating:
         person = Person(
             **{field: after[field] for field in PROFILE_FIELDS},
@@ -210,13 +207,13 @@ def apply_profile(
         db.add(person)
         db.flush()
     else:
-        assert person is not None
-        if person.version != plan.current_before["version"]:
+        person_obj = db.get(Person, plan.payload["person_id"])
+        if person_obj is None or person_obj.version != plan.current_before["version"]:
             raise LedgerConflict("인원 정보가 변경되었습니다. 다시 검토하세요.")
+        person = person_obj
         for field in PROFILE_FIELDS:
             setattr(person, field, after[field])
         person.version += 1
-    assert person is not None
     operation = add_operation(
         db,
         request_key=plan.request_key,

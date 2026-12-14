@@ -163,9 +163,15 @@ def inspect_ledger(db: Session) -> IntegrityReport:
     return report
 
 
-def repair_plan(db: Session, *, reason: str, request_key: str) -> LedgerPlan:
+def repair_plan(
+    db: Session,
+    *,
+    reason: str,
+    request_key: str,
+    report: IntegrityReport | None = None,
+) -> LedgerPlan:
     validate_request_key(request_key)
-    report = inspect_ledger(db)
+    report = report if report is not None else inspect_ledger(db)
     if report.blocking:
         raise ValueError(
             "구조·월·당시 정보 오류는 자동 계산 복구 대상이 아닙니다. 별도 정정/복원을 검토하세요."

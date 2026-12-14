@@ -9,6 +9,10 @@ if [ ! -f "$POINTBOOK_INTERPOLATION_FILE" ]; then POINTBOOK_INTERPOLATION_FILE=/
 pb_compose() { docker compose --env-file "$POINTBOOK_INTERPOLATION_FILE" -f "$POINTBOOK_ROOT/docker-compose.yml" "$@"; }
 export POINTBOOK_UID="${POINTBOOK_UID:-$(id -u)}"
 export POINTBOOK_GID="${POINTBOOK_GID:-$(id -g)}"
+if [ "$POINTBOOK_UID" = "0" ] || [ "$POINTBOOK_GID" = "0" ]; then
+  echo '오류: 비루트 운영 원칙에 따라 UID/GID 0(root)으로는 실행할 수 없습니다.' >&2
+  exit 1
+fi
 if [ -n "${POINTBOOK_PORT:-${DEPLOY_PORT:-${PORT:-}}}" ]; then
   export POINTBOOK_PORT="${POINTBOOK_PORT:-${DEPLOY_PORT:-${PORT:-}}}"
 fi

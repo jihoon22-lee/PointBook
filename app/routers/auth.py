@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.auth import current_user, login_user, logout_user
 from app.db import get_db
@@ -11,6 +11,8 @@ from app.services.rate_limit import login_limiter
 from app.template_utils import render
 
 router = APIRouter(tags=["auth"])
+MAX_PASSWORD_LENGTH = 256
+_DUMMY_PASSWORD_HASH = generate_password_hash("pointbook-timing-sentinel")
 
 
 def _client_ip(request: Request) -> str:
@@ -42,7 +44,14 @@ def login(
             429,
         )
     user = db.scalar(select(AdminUser).where(AdminUser.username == username))
-    if user is not None and check_password_hash(user.password_hash, password):
+    if len(password) > MAX_PASSWORD_LENGTH:
+        login_limiter.record_failure(username, ip)
+        return render(
+            request, "login.html", {"error": "아이디 또는 비밀번호가 올바르지 않습니다."}, 400
+        )
+    password_hash = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
+    valid_password = check_password_hash(password_hash, password)
+    if user is not None and valid_password:
         login_limiter.reset(username, ip)
         login_user(request, user)
         return RedirectResponse("/", status_code=303)

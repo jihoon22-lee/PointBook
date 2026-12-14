@@ -54,9 +54,11 @@ class Observation:
     monthly_action: str | None = None
 
 
-def _monthly_query(operation_id: int | None) -> Select[Any]:
+def _monthly_query(
+    operation_id: int | None, person_ids: Collection[int] | None = None
+) -> Select[Any]:
     if operation_id is None:
-        return select(
+        stmt = select(
             BalanceRecord.person_id.label("person_id"),
             MonthlySnapshot.month.label("month"),
             BalanceRecord.total,
@@ -74,26 +76,28 @@ def _monthly_query(operation_id: int | None) -> Select[Any]:
             BalanceRecord.id.label("order_id"),
             literal(0).label("kind_order"),
         ).join(MonthlySnapshot, MonthlySnapshot.id == BalanceRecord.snapshot_id)
-    ranked = (
-        select(
-            BalanceRevision.record_id,
-            BalanceRevision.version,
-            BalanceRevision.data_json,
-            func.row_number()
-            .over(partition_by=BalanceRevision.record_id, order_by=BalanceRevision.version.desc())
-            .label("position"),
-        )
-        .where(
-            or_(
-                BalanceRevision.operation_id.is_(None), BalanceRevision.operation_id <= operation_id
-            )
-        )
-        .subquery()
+        if person_ids is not None:
+            stmt = stmt.where(BalanceRecord.person_id.in_(person_ids))
+        return stmt
+    ranked_stmt = select(
+        BalanceRevision.record_id,
+        BalanceRevision.version,
+        BalanceRevision.data_json,
+        func.row_number()
+        .over(partition_by=BalanceRevision.record_id, order_by=BalanceRevision.version.desc())
+        .label("position"),
+    ).where(
+        or_(BalanceRevision.operation_id.is_(None), BalanceRevision.operation_id <= operation_id)
     )
+    if person_ids is not None:
+        ranked_stmt = ranked_stmt.join(
+            BalanceRecord, BalanceRecord.id == BalanceRevision.record_id
+        ).where(BalanceRecord.person_id.in_(person_ids))
+    ranked = ranked_stmt.subquery()
     data = ranked.c.data_json
     raw_time = func.replace(func.json_extract(data, "$.observed_at"), "T", " ")
     fractional_time = case((func.instr(raw_time, ".") > 0, raw_time), else_=raw_time.concat("."))
-    return (
+    stmt = (
         select(
             BalanceRecord.person_id.label("person_id"),
             func.json_extract(data, "$.month").label("month"),
@@ -118,19 +122,35 @@ def _monthly_query(operation_id: int | None) -> Select[Any]:
         .join(ranked, ranked.c.record_id == BalanceRecord.id)
         .where(ranked.c.position == 1)
     )
+    if person_ids is not None:
+        stmt = stmt.where(BalanceRecord.person_id.in_(person_ids))
+    return stmt
 
 
-def _source(operation_id: int | None = None) -> Subquery:
-    monthly = _monthly_query(operation_id).subquery()
-    monthly_with_previous = select(
-        monthly,
-        *[
-            func.lag(monthly.c[key])
-            .over(partition_by=monthly.c.person_id, order_by=monthly.c.month)
-            .label("previous_" + key)
-            for key in ("profile_data", "amount", "provenance")
-        ],
-    )
+def _source(
+    operation_id: int | None = None,
+    *,
+    person_ids: Collection[int] | None = None,
+    include_previous: bool = True,
+) -> Subquery:
+    monthly = _monthly_query(operation_id, person_ids=person_ids).subquery()
+    if include_previous:
+        monthly_with_previous = select(
+            monthly,
+            *[
+                func.lag(monthly.c[key])
+                .over(partition_by=monthly.c.person_id, order_by=monthly.c.month)
+                .label("previous_" + key)
+                for key in ("profile_data", "amount", "provenance")
+            ],
+        )
+    else:
+        monthly_with_previous = select(
+            monthly,
+            literal(None).label("previous_profile_data"),
+            literal(None).label("previous_amount"),
+            literal(None).label("previous_provenance"),
+        )
     adjustments = select(
         BalanceAdjustment.person_id,
         BalanceAdjustment.month,
@@ -152,6 +172,8 @@ def _source(operation_id: int | None = None) -> Subquery:
         literal(None).label("previous_amount"),
         literal(None).label("previous_provenance"),
     )
+    if person_ids is not None:
+        adjustments = adjustments.where(BalanceAdjustment.person_id.in_(person_ids))
     if operation_id is not None:
         if operation_id < 0:
             raise ValueError("정정판 작업 번호는 0 이상이어야 합니다.")
@@ -214,7 +236,7 @@ def latest_observations(
     같은 달의 더 이른 보정 관측은 직전 잔액에 사용할 수 있다. 동일 월/시각은 ID,
     ID까지 같으면 보정을 뒤로 정렬한다. 읽기로 빈 달의 관측을 생성하지 않는다.
     """
-    source = _source(operation_id)
+    source = _source(operation_id, person_ids=person_ids, include_previous=False)
     conditions = []
     if through_month is not None:
         conditions.append(source.c.month <= validate_month(through_month))

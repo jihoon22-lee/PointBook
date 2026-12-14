@@ -2,12 +2,12 @@
 {% block title %}월간 처리 - PointBook{% endblock %}
 {% block content %}
 <h1>월간 처리</h1>
-<p><a class="btn" id="request-template-link" href="/monthly/template.xlsx?month={{ month }}">이번 달 표준 Excel 양식 다운로드</a></p>
+<p><a class="btn" id="request-template-link" href="/monthly/template.xlsx?month={{ month|urlencode }}">이번 달 표준 Excel 양식 다운로드</a></p>
 <p><a class="btn" href="/drafts">저장한 초안 이어하기</a></p>
 
 <p class="muted">순사용에서 양수는 포인트 순감소, 음수는 관측 사이 순증가입니다. 거래 원인은 별도로 확인합니다.</p>
-{% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
-{% if done %}<p class="alert alert-success">월간 처리가 완료되었습니다.</p>{% endif %}
+{% if error %}<p class="alert alert-error" role="alert">{{ error }}</p>{% endif %}
+{% if done %}<p class="alert alert-success" role="status">월간 처리가 완료되었습니다.</p>{% endif %}
 
 <div class="card">
   <h2>요청서 등록</h2>

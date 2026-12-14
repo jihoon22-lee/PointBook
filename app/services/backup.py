@@ -239,7 +239,7 @@ def _backup_database(
         os.replace(temporary, final)
         _sync_directory(backup_dir)
         record_recovery_status(source, "backup", "verified")
-        _prune(backup_dir, keep, owner)
+        _prune(backup_dir, keep, owner, verified_new=final)
         return final
     except Exception:
         if not final.exists():
@@ -253,16 +253,34 @@ def _backup_database(
         temporary.unlink(missing_ok=True)
 
 
-def _prune(backup_dir: Path, keep: int, owner: str) -> None:
+def _is_owned_verified_backup(path: Path, owner: str) -> bool:
+    """보관 정리용 검증: 소유자·manifest 형식·파일 SHA-256 일치를 확인한다.
+
+    복원(validate_backup)은 매번 SQLite 전체 무결성·합계까지 다시 검증한다.
+    """
+    try:
+        metadata = json.loads(path.with_suffix(".json").read_text())
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("format") == 1
+            and metadata.get("owner") == owner
+            and isinstance(metadata.get("database"), dict)
+            and isinstance(metadata.get("sha256"), str)
+            and metadata["sha256"] == _digest(path)
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _prune(backup_dir: Path, keep: int, owner: str, *, verified_new: Path | None = None) -> None:
     backups = sorted(backup_dir.glob(f"{owner}-*.db"), reverse=True)
+    if len(backups) <= keep:
+        return
     # 기존 손상/불완전 사본을 성공 목록에 넣거나 다른 DB의 파일을 지우지 않는다.
     verified = []
     for candidate in backups:
-        try:
-            if validate_backup(candidate)["owner"] == owner:
-                verified.append(candidate)
-        except BackupError:
-            continue
+        if candidate == verified_new or _is_owned_verified_backup(candidate, owner):
+            verified.append(candidate)
     for old in verified[keep:]:
         old.unlink()
         old.with_suffix(".json").unlink(missing_ok=True)
