@@ -58,16 +58,17 @@ def test_server_reset_is_reflected_in_carry_input_and_progress(page):
     assert page.input_value('[name="carry_0"]') == ""
     assert "77" in page.inner_text("#preserved-absent-carries")
     # 서버 저장은 끝났지만 응답이 도착하기 전에 다른 칸을 바꾸거나 이월을 재입력한다.
-    page.evaluate("""() => {
-        const send=window.fetch;
-        window.fetch=async function(url,opts) {
-          const response=await send(url,opts);
-          if (url!=='/drafts/save'||!window.holdNextSave) return response;
-          window.holdNextSave=false;
-          return new Promise(resolve=>{window.resume=()=>{window.resume=null;resolve(response)}});
-        };
-    }""")
     for name, reentered in [("합성변경갑", ""), ("합성변경을", "888")]:
+        # 새로고침으로 이전 페이지의 지연 설정도 사라지므로 매 회 새 응답을 잡는다.
+        page.evaluate("""() => {
+            const send=window.fetch;
+            window.fetch=async function(url,opts) {
+              const response=await send(url,opts);
+              if (url!=='/drafts/save'||!window.holdNextSave) return response;
+              window.holdNextSave=false;
+              return new Promise(resolve=>{window.resume=()=>{window.resume=null;resolve(response)}});
+            };
+        }""")
         page.fill('[name="carry_0"]', "777")
         wait_saved(page)
         version = int(page.input_value('[name="draft_version"]'))
