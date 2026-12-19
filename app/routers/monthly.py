@@ -1,3 +1,4 @@
+import json
 import re
 import uuid
 from typing import Any
@@ -22,9 +23,10 @@ from app.services.absent_carries import (
     bindings_from_form,
     preserved_entries,
     preserved_from_form,
+    prior_row_carry,
     reconcile,
 )
-from app.services.backup import backup_database
+from app.services.backup import BackupError, backup_database, before_write
 from app.services.balance import build_balance_records, create_monthly_snapshot
 from app.services.carry_inputs import carry_input_state
 from app.services.dates import current_month, validate_month
@@ -42,10 +44,15 @@ from app.services.history import profile_for_person
 from app.services.identifiers import normalize_point_no
 from app.services.import_notes import join_notices, normalize_notice, split_notice
 from app.services.ledger import LedgerConflict, add_operation, find_replay
-from app.services.observations import latest_observations
+from app.services.observations import has_later_observation
 from app.services.paired_images import merge_roster
-from app.services.parsing import MAX_REVIEW_FORM_FIELDS, RawRequestRow, parse_pasted_raw
-from app.services.request_profiles import choose, reset_target
+from app.services.parsing import MAX_REVIEW_FORM_FIELDS, RawRequestRow, parse_pasted_raw, stored_row
+from app.services.request_profiles import (
+    ManualLink,
+    pending_from_form,
+    reset_target,
+    visible_choices,
+)
 from app.services.review import (
     Review,
     canonical_money,
@@ -56,6 +63,7 @@ from app.services.review import (
     raw_rows_from_form,
     review_rows,
 )
+from app.services.review_cells import confirmed_numbers
 from app.services.roster_recovery import can_recover_roster
 from app.services.sync import ABSENT_ACTIONS, RequestRow, apply_analysis
 from app.services.tenure import tenure_labels
@@ -311,7 +319,7 @@ async def _parse_uploaded_file(
     payment, roster_read = await read_images(
         [(data, filename, False), (roster_data, roster_file.filename or "", True)]
     )
-    paired = merge_roster(payment.rows, roster_read.rows)
+    paired = await anyio.to_thread.run_sync(merge_roster, payment.rows, roster_read.rows)
     notice = join_notices(payment.notice, roster_read.notice, paired.import_notice)
     return paired.rows, "image", FormData([*form.multi_items(), ("import_notice", notice)])
 
@@ -341,7 +349,7 @@ async def upload(request: Request, db: Session = Depends(get_db)) -> Response:
         if has_roster and not has_file:
             raise ValueError("개인번호 명단과 함께 금액이 있는 요청서 사진을 선택해 주세요.")
         if pasted.strip():
-            rows = parse_pasted_raw(pasted)
+            rows = await anyio.to_thread.run_sync(parse_pasted_raw, pasted)
         elif isinstance(file, StarletteUploadFile) and file.filename:
             rows, source, form = await _parse_uploaded_file(file, roster_file, month, form)
         if not rows:
@@ -384,6 +392,21 @@ def _finish_upload(
     return store_review_response(request, db, month, rows, source=source, form=form)
 
 
+def _submitted_info(form: FormData, rows: list[RawRequestRow], result: Review) -> dict[str, Any]:
+    return {
+        "draft_id": str(form.get("draft_id", "")),
+        "draft_version": str(form.get("draft_version", "")),
+        "pending_choices": visible_choices(pending_from_form(form), rows, result.raw_rows),
+    }
+
+
+def _preserve_before_link(form: FormData, row: RawRequestRow, month: str) -> FormData:
+    if not row.carry:
+        return form
+    previous = prior_row_carry(stored_row(row), month, row.carry)
+    return FormData([*form.multi_items(), ("preserved_absent_carry", previous)])
+
+
 @router.post("/link")
 async def link_person(request: Request, db: Session = Depends(get_db)) -> Response:
     """선택한 인원의 포인트번호를 보완하고 프로필 차이는 별도 확인한다."""
@@ -402,8 +425,15 @@ def _link_person_sync(request: Request, db: Session, form: FormData) -> Response
         targets = [(index, row) for index, row in enumerate(rows) if row.row_id == row_id]
         if len(targets) != 1:
             raise ValueError("연결할 요청서 행을 확인하세요.")
-        index, row = targets[0]
-        selection = str(form.get(f"link_person_{index}", ""))
+        submitted_id = next(
+            (
+                key.removeprefix("row_id_")
+                for key, value in form.multi_items()
+                if key.startswith("row_id_") and value == row_id
+            ),
+            "",
+        )
+        selection = str(form.get(f"link_person_{submitted_id}", ""))
         if not re.fullmatch(r"[1-9][0-9]{0,17}:[1-9][0-9]{0,17}", selection):
             raise ValueError("연결할 기존 인원을 선택하세요.")
         person_id, version = (int(value) for value in selection.split(":"))
@@ -412,16 +442,7 @@ def _link_person_sync(request: Request, db: Session, form: FormData) -> Response
         )
         if person is None or person.version != version:
             raise ValueError("선택한 인원 정보가 변경되었습니다. 다시 검수하여 후보를 확인하세요.")
-        try:
-            current_point = normalize_point_no(row.point_no)
-        except ValueError:
-            current_point = ""
-        if current_point != person.point_no:
-            reset_target(row)
-        row.point_no = person.point_no
-        row.link_state = f"manual:{person.point_no}"
-        # 연결 이전에 입력한 잔액이 다른 사람에게 적용되지 않도록 다시 확인받는다.
-        row.carry = ""
+        link = ManualLink(row_id, person_id, version, person.point_no)
     except ValueError as exc:
         result = review_rows(db, month, rows, import_notice=str(form.get("import_notice", "")))
         result.errors["link"] = str(exc)
@@ -438,10 +459,7 @@ def _link_person_sync(request: Request, db: Session, form: FormData) -> Response
             result,
             db=db,
             request_key=str(form.get("request_key", "")),
-            draft_info={
-                "draft_id": str(form.get("draft_id", "")),
-                "draft_version": str(form.get("draft_version", "")),
-            },
+            draft_info=_submitted_info(form, rows, result),
             input_source=str(form.get("input_source", "manual")),
             deactivated=deactivated_from_form(form),
             absent_bindings=bindings_from_form(form),
@@ -450,7 +468,7 @@ def _link_person_sync(request: Request, db: Session, form: FormData) -> Response
             expected_amount=str(form.get("expected_amount", "")),
             status=400,
         )
-    return store_review_response(request, db, month, rows, form=form)
+    return store_review_response(request, db, month, rows, form=form, link=link)
 
 
 @router.post("/choose")
@@ -467,31 +485,17 @@ def _choose_profile_sync(request: Request, db: Session, form: FormData) -> Respo
         rows = raw_rows_from_form(form)
     except ValueError as exc:
         return _error_response(request, db, month, str(exc))
+    if request.url.path.endswith("/choose"):
+        return store_review_response(request, db, month, rows, form=form)
     try:
-        if request.url.path.endswith("/new"):
-            row_id = str(form.get("new_row", ""))
-            field, side = "", ""
-        else:
-            parts = str(form.get("profile_choice", "")).split(":")
-            if len(parts) != 3:
-                raise ValueError("선택할 항목을 확인하세요.")
-            row_id, field, side = parts
+        row_id = str(form.get("new_row", ""))
         targets = [row for row in rows if row.row_id == row_id]
         if len(targets) != 1:
             raise ValueError("선택할 요청서 행을 확인하세요.")
         row = targets[0]
-        if request.url.path.endswith("/new"):
-            reset_target(row)
-            row.point_no, row.link_state, row.carry = "", "new", ""
-        else:
-            person = db.scalar(
-                select(Person)
-                .options(joinedload(Person.team))
-                .where(Person.point_no == normalize_point_no(row.point_no))
-            )
-            if person is None:
-                raise ValueError("연결된 인원이 변경되었습니다. 다시 연결하세요.")
-            choose(row, person, field, side)
+        form = _preserve_before_link(form, row, month)
+        reset_target(row)
+        row.point_no, row.link_state, row.carry = "", "new", ""
     except ValueError as exc:
         result = review_rows(db, month, rows, import_notice=str(form.get("import_notice", "")))
         result.token = ""
@@ -501,10 +505,7 @@ def _choose_profile_sync(request: Request, db: Session, form: FormData) -> Respo
             result,
             db=db,
             request_key=str(form.get("request_key", "")),
-            draft_info={
-                "draft_id": str(form.get("draft_id", "")),
-                "draft_version": str(form.get("draft_version", "")),
-            },
+            draft_info=_submitted_info(form, rows, result),
             input_source=str(form.get("input_source", "manual")),
             deactivated=deactivated_from_form(form),
             absent_bindings=bindings_from_form(form),
@@ -528,7 +529,9 @@ def _review_sync(request: Request, db: Session, form: FormData) -> Response:
     month = str(form.get("month", ""))
     try:
         recover = request.url.path == "/monthly/recover-roster"
-        rows = raw_rows_from_form(form, clear_source_issues=not recover)
+        rows = raw_rows_from_form(
+            form, clear_source_issues=not recover and form.get("input_source") != "xlsx"
+        )
     except ValueError as exc:
         return _error_response(request, db, month, str(exc))
     return store_review_response(request, db, month, rows, form=form, recover=recover)
@@ -543,6 +546,7 @@ def store_review_response(
     form: FormData | None = None,
     source: str = "manual",
     recover: bool = False,
+    link: ManualLink | None = None,
 ) -> Response:
     form = form or FormData()
     source = str(form.get("input_source", source))
@@ -557,27 +561,68 @@ def store_review_response(
         "draft_version": str(form.get("draft_version", "")),
     }
     status, message = 200, ""
+    pending = pending_from_form(form)
+    choices = None
+    if request.url.path == "/monthly/choose":
+        choices = [str(v) for v in form.getlist("profile_choice")]
+        if form.get("apply_choices") == "yes":
+            choices.extend(pending)
+            pending = []
     try:
-        save = recover_draft_roster if recover else review_and_save_draft
-        draft, result = save(
-            db,
-            owner_id=int(request.session["admin_id"]),
-            payload=draft_payload(
-                month,
-                rows,
-                deactivated=deactivated,
-                absent_bindings=bindings_from_form(form),
-                preserved_absent_carries=preserved_from_form(form),
-                expected_count=expected_count,
-                expected_amount=expected_amount,
-                source=source,
-                import_notice=import_notice,
-            ),
-            request_key=key,
-            draft_id=info["draft_id"],
-            version=info["draft_version"],
+        payload = draft_payload(
+            month,
+            rows,
+            deactivated=deactivated,
+            absent_bindings=bindings_from_form(form),
+            preserved_absent_carries=preserved_from_form(form),
+            expected_count=expected_count,
+            expected_amount=expected_amount,
+            source=source,
+            import_notice=import_notice,
         )
+        # 새 대상을 저장할 때만 그 행의 이전 비교 선택을 해제한다.
+        cleared = (
+            link.row_id
+            if link
+            else str(form.get("new_row", ""))
+            if request.url.path == "/monthly/new"
+            else ""
+        )
+        remaining = [a for a in pending if a.partition(":")[0] != cleared]
+        if remaining:
+            payload["pending_choices"] = remaining
+        owner = int(request.session["admin_id"])
+        if recover:
+            draft, result = recover_draft_roster(
+                db,
+                owner_id=owner,
+                payload=payload,
+                request_key=key,
+                draft_id=info["draft_id"],
+                version=info["draft_version"],
+            )
+        else:
+            checked = (
+                confirmed_numbers(form)
+                if request.url.path == "/monthly/review" and source == "xlsx"
+                else None
+            )
+            draft, result = review_and_save_draft(
+                db,
+                owner_id=owner,
+                payload=payload,
+                request_key=key,
+                draft_id=info["draft_id"],
+                version=info["draft_version"],
+                confirmed=checked,
+                choices=choices,
+                link=link,
+            )
         info = draft_state(draft)
+        if result.errors:
+            info["saved_preserved"] = json.loads(draft.payload_json).get(
+                "preserved_absent_carries", []
+            )
         status = 400 if result.errors and not recover else 200
     except DraftError as exc:
         status, message = exc.status, str(exc)
@@ -601,6 +646,12 @@ def store_review_response(
             expected_amount,
             import_notice=import_notice,
         )
+    if choices is not None or pending or status >= 409:
+        result.token = ""
+    if pending or choices is not None:
+        actions = remaining if info.get("draft_saved_at") else pending_from_form(form)
+        info["pending_choices"] = visible_choices(actions, rows, result.raw_rows)
+    preserved = info.pop("saved_preserved", preserved_from_form(form))
     return review_response(
         request,
         month,
@@ -611,7 +662,7 @@ def store_review_response(
         input_source=source,
         deactivated=deactivated,
         absent_bindings=bindings_from_form(form),
-        preserved_absent_carries=preserved_from_form(form),
+        preserved_absent_carries=preserved,
         expected_count=expected_count,
         expected_amount=expected_amount,
         message=message,
@@ -672,6 +723,8 @@ def _precheck_confirm(
     deactivated: dict[str, str],
     replay_error: str,
 ) -> tuple[str, int] | None:
+    if pending_from_form(form) or form.get("profile_choice"):
+        return "모아 둔 인원 정보 선택을 검수한 뒤 확정하세요.", 409
     if result.pending_profiles:
         return (
             "기존 정보와 다른 항목의 값을 먼저 선택하세요.",
@@ -715,19 +768,13 @@ def _persist_confirm(
     draft: Any,
 ) -> str:
     # 검수 이후 생긴 이후 월 관측 뒤로 기록을 쓰지 않는다. 건너뛰지 않고 전체를 되돌린다.
-    later = [
-        observation
-        for observation in latest_observations(
-            db,
-            person_ids=[c.person_id for c in result.analysis.changes if c.person_id],
-        ).values()
-        if observation.month > month
-    ]
-    if later:
+    existing_ids = [c.person_id for c in result.analysis.changes if c.person_id is not None]
+    if has_later_observation(db, month, existing_ids):
         raise LedgerConflict(
             "이후 월의 잔액 관측이 있는 인원이 있어 이 월을 확정할 수 없습니다. 다시 검수하세요."
         )
-    backup_database()
+    if before_write(db, backup_database) is None:
+        raise BackupError("변경 전 검증 백업을 만들 수 없습니다.")
     before = {
         p.point_no: profile_for_person(p)
         for p in db.scalars(select(Person).options(joinedload(Person.team))).all()
@@ -759,7 +806,13 @@ def _persist_confirm(
     people = {p.point_no: p for p in db.scalars(select(Person)).all()}
     carry_map = {people[c.point_no].id: carries[c.point_no] for c in result.analysis.changes}
     amount_map = {people[c.point_no].id: c.amount for c in result.analysis.changes}
-    records = build_balance_records(db, month, carry_map, amount_map)
+    # 확정 직전 같은 쓰기 잠금 안에서 다시 대조한 직전 잔액이다. 0원과 미관측을 구분한다.
+    previous = {
+        people[c.point_no].id: result.prev_totals[c.point_no]
+        for c in result.analysis.changes
+        if c.point_no in result.prev_totals
+    }
+    records = build_balance_records(db, month, carry_map, amount_map, locked_previous=previous)
     by_id = {p.id: p for p in people.values()}
     notes = {row.point_no: row.note for row in result.rows}
     for record in records:
@@ -810,10 +863,7 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
             result,
             db=db,
             request_key=request_key,
-            draft_info={
-                "draft_id": str(form.get("draft_id", "")),
-                "draft_version": str(form.get("draft_version", "")),
-            },
+            draft_info=_submitted_info(form, rows, result),
             input_source=str(form.get("input_source", "manual")),
             deactivated=deactivated,
             absent_bindings=bindings_from_form(form),
@@ -871,6 +921,11 @@ def _confirm_sync(request: Request, db: Session, form: FormData) -> Response:
     except DraftError as exc:
         db.rollback()
         return response(str(exc), exc.status)
+    except BackupError:
+        db.rollback()
+        return response(
+            "변경 전 검증 백업을 만들 수 없어 확정하지 않았습니다. 백업 상태를 확인하세요.", 409
+        )
     except LedgerConflict as exc:
         db.rollback()
         return response(str(exc), 409)

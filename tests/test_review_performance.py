@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -35,8 +36,9 @@ def test_explicit_review_issues_token_but_autosave_only_compares_it(auth_client,
     values = review_fields(response)
     draft = db.get(MonthlyDraft, values["draft_id"])
     payload = json.loads(draft.payload_json)
-    original_token = payload["review_token"]
-    assert original_token and draft.review_state == "reviewed"
+    # 리디렉션 GET은 새로 검수한다. 자동 저장에는 실제로 화면이 받은 값을 제출한다.
+    original_token = values["review_token"]
+    assert original_token and payload["review_token"] and draft.review_state == "reviewed"
 
     values["amount_0"] = "101"
     saved = auth_client.post("/drafts/save", data=values)
@@ -155,3 +157,68 @@ def test_stale_explicit_review_preserves_page_and_newer_saved_draft(auth_client,
     assert restored["draft_version"] == original["draft_version"]
     db.expire_all()
     assert draft.payload_json == before and draft.version == version
+
+
+def test_autosave_reads_previous_totals_only_for_absent_people(auth_client, db, monkeypatch):
+    from app.services import review
+    from app.services.balance import create_monthly_snapshot
+
+    present = make_person(db, "0011", "합성대원", point_no="00000011", grade="")
+    absent = make_person(db, "22", "기존비재직", point_no="00000022", grade="", status="inactive")
+    shared = make_person(db, None, "누락공용", point_no="00000033", account_type="shared")
+    create_monthly_snapshot(
+        db,
+        "2026-05",
+        [
+            BalanceRecord(person_id=p.id, amount=0, carry_balance=total, total=total, usage=0)
+            for p, total in ((present, 200), (absent, 0), (shared, 30))
+        ],
+    )
+    data = review_fields(auth_client.post("/monthly/review", data=request_data()))
+    data["deactivated_carry_" + absent.point_no] = "1"
+    original = review.previous_totals
+    reads = []
+
+    def capture(session, month, person_ids=None):
+        reads.append(person_ids)
+        return original(session, month, person_ids)
+
+    monkeypatch.setattr(review, "previous_totals", capture)
+    saved = auth_client.post("/drafts/save", data=data)
+    assert saved.status_code == 200 and saved.json()["draft_review_state"] == "incomplete"
+    assert reads == [[absent.id]]
+    reopened = auth_client.get("/drafts/" + data["draft_id"])
+    assert "직전 총 잔액보다 1원 많습니다" in reopened.text
+    assert reads == [[absent.id], None]
+
+
+def test_confirm_reuses_only_totals_read_inside_writer_lock(auth_client, db, monkeypatch):
+    from app.services import review
+    from app.services.balance import create_monthly_snapshot
+
+    person = make_person(db, "0011", "합성대원", point_no="00000011", grade="")
+    create_monthly_snapshot(
+        db,
+        "2026-05",
+        [BalanceRecord(person_id=person.id, amount=200, carry_balance=0, total=200, usage=0)],
+    )
+    data = review_fields(auth_client.post("/monthly/review", data=request_data()))
+    data["ack_warnings"] = "yes"
+    original = review.previous_totals
+    reads = []
+
+    def capture(session, month, person_ids=None):
+        reads.append(month)
+        if len(reads) == 1:
+            return {person.id: 111}
+        return original(session, month, person_ids)
+
+    monkeypatch.setattr(review, "previous_totals", capture)
+    monkeypatch.setattr(
+        "app.services.balance.previous_totals", lambda *args: pytest.fail("직전 잔액 중복 조회")
+    )
+    response = auth_client.post("/monthly/confirm", data=data, follow_redirects=False)
+    assert response.status_code == 303
+    assert reads == ["2026-08", "2026-08"]
+    last = db.scalar(select(BalanceRecord).order_by(BalanceRecord.id.desc()).limit(1))
+    assert (last.carry_balance, last.amount, last.total, last.usage) == (35, 100, 135, 165)

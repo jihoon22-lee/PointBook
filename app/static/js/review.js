@@ -8,7 +8,10 @@
   var jump = document.getElementById('confirm-error-jump');
   var errorTarget = null;
   function reveal(input) {
-    if (!input) return;
+    if (!input || !form.contains(input)) {
+      showError('해당 입력이 사라졌습니다. 수정 내용을 다시 검수하세요.', form.querySelector('[formaction="/monthly/review"]'));
+      return;
+    }
     var row = input.closest('tr');
     var balance = input.closest('.balance-item');
     var cell = input.closest('td');
@@ -59,13 +62,15 @@
     reveal(input);
   }, true);
   form.querySelectorAll('.review-error-link').forEach(function (button) {
-    button.addEventListener('click', function () {
-      var key = button.getAttribute('data-error-key');
-      var target = button.getAttribute('data-error-field');
+    // 행 삭제로 name의 숫자가 바뀌어도 검수 당시 입력 자체를 가리킨다.
+    var key = button.getAttribute('data-error-key');
+    var target = button.getAttribute('data-error-field');
+    var input = (target && form.elements.namedItem(target)) || form.elements.namedItem(key);
+    if (!input) {
       var row = Array.prototype.find.call(table.tBodies[0].rows, function (item) { return item.getAttribute('data-row-id') === key; });
-      reveal((target && form.elements.namedItem(target)) || form.elements.namedItem(key) ||
-        (row && row.querySelector('[data-field="name"]')));
-    });
+      input = row && row.querySelector('[data-field="name"]');
+    }
+    button.addEventListener('click', function () { reveal(input); });
   });
   function changed() {
     document.getElementById('review-token').value = '';
@@ -75,9 +80,20 @@
     var acknowledgement = form.querySelector('[name="ack_warnings"]');
     if (acknowledgement) acknowledgement.checked = false;
   }
+  window.pointbookReviewFeedback.changed = changed;
+  form.addEventListener('paste', function (event) {
+    var input = event.target;
+    if (!event.clipboardData || !input.matches('input[type="text"]')) return;
+    var value = event.clipboardData.getData('text').replace(/\r?\n$/, '');
+    if (/[\n\r\t]/.test(value)) {
+      event.preventDefault();
+      showError('여러 줄이나 여러 칸을 한 칸에 붙여넣을 수 없습니다. 원본을 확인하세요.', input);
+      reveal(input);
+    }
+  });
   form.addEventListener('input', function (event) {
     var name = event.target.name || '';
-    if (!name) return;
+    if (!name || event.target.getAttribute('data-field') === 'link_person') return;
     if (name.indexOf('carry_') === 0 || name.indexOf('deactivated_carry_') === 0 || name === 'ack_warnings') return;
     changed();
   });

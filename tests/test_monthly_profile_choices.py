@@ -263,6 +263,7 @@ def test_explicit_new_restores_incoming_and_rejects_existing_number(auth_client,
     values = review_fields(response)
     assert values["point_no_0"] == "" and values["link_state_0"] == "new"
     assert values["team_0"] == "요청팀" and values["carry_0"] == ""
+    assert "이전 입력" in response.text and "35" in response.text
     assert confirm(auth_client, response).status_code == 400
     values["point_no_0"] = person.point_no
     rejected = auth_client.post("/monthly/review", data=values)
