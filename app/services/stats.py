@@ -1,13 +1,13 @@
 """월별 지급·상태와 현재 팀·계급으로 활동/보유 잔액을 집계한다."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select, union
+from sqlalchemy import func, select, true, union
 from sqlalchemy.orm import Session, joinedload
 
-from app.models import BalanceAdjustment, LedgerOperation, MonthlySnapshot, Person, utcnow
+from app.models import BalanceAdjustment, LedgerOperation, MonthlySnapshot, Person, Team, utcnow
 from app.services.dates import validate_month
 from app.services.history import current_person_profile, profile_for_person
 from app.services.observations import Observation, latest_observations, observation_events
@@ -87,6 +87,7 @@ class PersonStat:
     current_reference_total: int | None = None
     current_reference_name: str = ""
     deactivated: bool = False
+    team_id: int | None = None
 
 
 @dataclass
@@ -115,10 +116,40 @@ def _text(profile: dict[str, Any], key: str, default: str = "") -> str:
     return str(value) if value is not None else default
 
 
-def _matches(profile: dict[str, Any], account_type: str, team_name: str | None) -> bool:
-    return (account_type == "all" or profile.get("account_type") == account_type) and (
-        team_name is None or _text(profile, "team_name") == team_name
+def _deactivated(activity: Observation | None) -> bool:
+    if (
+        not activity
+        or activity.profile.get("account_type") != "person"
+        or activity.profile.get("status") != "inactive"
+    ):
+        return False
+    if activity.monthly_action is not None:
+        return activity.monthly_action == "deactivated"
+    return (
+        activity.previous_monthly_type == "person" and activity.previous_monthly_status == "active"
     )
+
+
+def _accumulate(
+    summary: MonthSummary, balance: Observation | None, activity: Observation | None
+) -> None:
+    """화면·Excel·추이가 공유하는 월별 합계. 미관측 계정의 현재 잔액은 합산하지 않는다."""
+    summary.count += 1
+    if balance is not None:
+        summary.total_balance += balance.total or 0
+        summary.known_balance_count += int(balance.total is not None)
+        summary.observed_count += int(balance.month == summary.month)
+    elif activity is None:
+        summary.unknown_count += 1
+    if activity is not None:
+        summary.total_amount += activity.amount or 0
+        summary.total_usage += activity.usage or 0
+        summary.processed_count += int(activity.amount is not None)
+        summary.active_count += int(
+            activity.profile.get("account_type") == "person"
+            and activity.profile.get("status") == "active"
+        )
+        summary.deactivated_count += int(_deactivated(activity))
 
 
 def _row(
@@ -129,17 +160,24 @@ def _row(
     current_reference: bool = False,
 ) -> PersonStat:
     base = observation or activity
-    profile = base.profile if base else profile_for_person(person)
+    balance_profile = current_person_profile(observation.profile, person) if observation else None
+    activity_profile = (
+        balance_profile
+        if activity is observation
+        else (current_person_profile(activity.profile, person) if activity else None)
+    )
+    profile = balance_profile or activity_profile or profile_for_person(person)
     provenance = base.provenance if base else "unobserved"
     return PersonStat(
         person_id=person.id,
         point_no=_text(profile, "point_no"),
         personal_no=profile.get("personal_no"),
         name=_text(profile, "name", f"계정 #{person.id} · 당시 이름 미확인"),
+        team_id=person.team_id,
         team_name=_text(profile, "team_name"),
         team_color=_text(profile, "team_color", "#9aa3ad"),
         grade=_text(profile, "grade"),
-        status=_text(profile, "status", "unknown"),
+        status=_text(profile, "status", "unknown") if base else "unknown",
         carry_balance=activity.carry_balance if activity else None,
         amount=activity.amount if activity else None,
         usage=activity.usage if activity else None,
@@ -156,65 +194,75 @@ def _row(
         note=observation.note if observation else "",
         activity_note=activity.note if activity else "",
         activity_version=activity.version if activity else None,
-        activity_profile=activity.profile if activity else None,
+        activity_profile=activity_profile,
         activity_provenance=activity.provenance if activity else "unknown",
-        balance_profile=observation.profile if observation else None,
+        balance_profile=balance_profile,
         current_reference_total=person.current_carry_balance + person.current_amount
         if current_reference
         else None,
         current_reference_name=person.name if current_reference or not profile else "",
-        deactivated=bool(
-            activity
-            and activity.profile.get("account_type") == "person"
-            and activity.profile.get("status") == "inactive"
-            and (
-                activity.monthly_action == "deactivated"
-                if activity.monthly_action is not None
-                else activity.previous_monthly_type == "person"
-                and activity.previous_monthly_status == "active"
-            )
-        ),
+        deactivated=_deactivated(activity),
     )
 
 
-def _teams(rows: list[PersonStat], *, active_only: bool = False) -> list[TeamStat]:
-    """충전·순사용과 잔액은 각각 해당 기록의 유형·재직 상태로 집계한다."""
-    result: dict[str, TeamStat] = {}
-    members: dict[str, set[int]] = {}
-    active: dict[str, set[int]] = {}
-    observed: dict[str, set[int]] = {}
+def _unassigned_label(names: list[str]) -> str:
+    """활동·보유 표에 같은 미배정 이름을 쓰되 실제 팀 이름과 겹치지 않게 한다."""
+    unassigned = "팀 없음"
+    if unassigned in names:
+        unassigned = "팀 없음 (미배정)"
+        suffix = 2
+        while unassigned in names:
+            unassigned = f"팀 없음 (미배정 {suffix})"
+            suffix += 1
+    return unassigned
+
+
+def _teams(rows: list[PersonStat], unassigned: str, *, active_only: bool = False) -> list[TeamStat]:
+    """한 인원은 현재 팀에 한 번 센다. 활동과 보유는 각각 해당 관측의 재직 상태로 판단한다."""
+    result: dict[int | None, TeamStat] = {}
     for row in rows:
-        for kind, profile in (("activity", row.activity_profile), ("balance", row.balance_profile)):
-            if profile is None or (active_only and profile.get("status") != "active"):
+        activity, balance = row.activity_profile, row.balance_profile
+        if active_only:
+            if activity and activity.get("status") != "active":
+                activity = None
+            if balance and balance.get("status") != "active":
+                balance = None
+            if not (activity or balance):
                 continue
-            name = _text(profile, "team_name", "당시 팀 미확인") or "팀 없음"
-            if name not in result:
-                result[name] = TeamStat(name, _text(profile, "team_color", "#9aa3ad"), 0, 0, 0, 0)
-                members[name], active[name], observed[name] = set(), set(), set()
-            members[name].add(row.person_id)
-            if kind == "activity":
-                result[name].total_amount += row.amount or 0
-                result[name].total_usage += row.usage or 0
-                active[name].add(row.person_id)
-                result[name].workforce_count += int(
-                    profile.get("account_type") == "person"
-                    and (profile.get("status") == "active" or row.deactivated)
-                )
-            else:
-                result[name].total_balance += row.total or 0
-                observed[name].add(row.person_id)
-        if row.balance_kind == "unobserved" and not active_only:
-            name = row.team_name or "팀 없음"
-            if name not in result:
-                result[name] = TeamStat(name, row.team_color, 0, 0, 0, 0)
-                members[name], active[name], observed[name] = set(), set(), set()
-            members[name].add(row.person_id)
-            result[name].unknown_count += 1
-    for name, team in result.items():
-        team.count = len(members[name])
-        team.processed_count = len(active[name])
-        team.observed_count = len(observed[name])
+        if row.team_id not in result:
+            result[row.team_id] = TeamStat(row.team_name or unassigned, row.team_color, 0, 0, 0, 0)
+        team = result[row.team_id]
+        team.count += 1
+        if activity:
+            team.total_amount += row.amount or 0
+            team.total_usage += row.usage or 0
+            team.processed_count += 1
+            team.workforce_count += int(
+                activity.get("account_type") == "person"
+                and (activity.get("status") == "active" or row.deactivated)
+            )
+        if balance:
+            team.total_balance += row.total or 0
+            team.observed_count += 1
+        elif row.balance_kind == "unobserved":
+            team.unknown_count += 1
     return sorted(result.values(), key=lambda t: t.name)
+
+
+def _select(observation: Observation | None, account_type: str) -> Observation | None:
+    if (
+        observation
+        and account_type != "all"
+        and observation.profile.get("account_type") != account_type
+    ):
+        return None
+    return observation
+
+
+def _unclassified(observation: Observation | None) -> Observation | None:
+    if observation and observation.profile.get("account_type") not in {"person", "shared"}:
+        return observation
+    return None
 
 
 def _assemble(
@@ -230,81 +278,60 @@ def _assemble(
     *,
     summary_only: bool = False,
 ) -> Report:
-    """summary_only는 추이처럼 요약만 쓰는 호출에서 정렬·팀 집계를 생략한다. 요약 값은 같다."""
+    """추이는 같은 필터·합계를 쓰되 화면용 행·프로필 복사와 팀 집계는 생략한다."""
     activities = {o.person_id: o for o in events if o.kind == "monthly"}
-    candidates = set(people) if scope == "as_of" else set(balances) | set(activities)
+    candidates = people.keys() if scope == "as_of" else balances.keys() | activities.keys()
     rows, unclassified = [], []
+    summary = MonthSummary(month, 0, 0, 0, 0)
     for pid in candidates:
         if person_id is not None and pid != person_id:
             continue
         person = people[pid]
+        if team_name is not None and (person.team.name if person.team else "") != team_name:
+            continue
         balance, activity = balances.get(pid), activities.get(pid)
-        same_observation = balance is not None and balance is activity
-        if balance:
-            balance = replace(balance, profile=current_person_profile(balance.profile, person))
-        if same_observation:
-            activity = balance
-        elif activity:
-            activity = replace(activity, profile=current_person_profile(activity.profile, person))
-        selected_balance = (
-            balance if balance and _matches(balance.profile, account_type, team_name) else None
-        )
-        selected_activity = (
-            activity if activity and _matches(activity.profile, account_type, team_name) else None
-        )
-        if selected_balance or selected_activity:
-            rows.append(_row(person, selected_balance, selected_activity))
-        elif (
+        selected_balance = _select(balance, account_type)
+        selected_activity = _select(activity, account_type)
+        current_reference = (
             balance is None
             and activity is None
-            and _matches(profile_for_person(person), account_type, team_name)
-        ):
-            # This is explicitly present-day reference information, never a historic fact.
-            rows.append(_row(person, None, None, current_reference=True))
-
-        def classification_unknown(observation: Observation | None) -> bool:
-            if observation is None:
-                return False
-            profile = observation.profile
-            return (
-                account_type != "all"
-                and profile.get("account_type") not in {"person", "shared"}
-                and _matches(profile, "all", team_name)
-            )
-
-        unknown_balance = balance if classification_unknown(balance) else None
-        unknown_activity = activity if classification_unknown(activity) else None
-        if unknown_balance or unknown_activity:
-            unclassified.append(_row(person, unknown_balance, unknown_activity))
+            and (account_type == "all" or account_type == person.account_type)
+        )
+        if selected_balance or selected_activity or current_reference:
+            _accumulate(summary, selected_balance, selected_activity)
+            if not summary_only:
+                rows.append(
+                    _row(
+                        person,
+                        selected_balance,
+                        selected_activity,
+                        current_reference=current_reference,
+                    )
+                )
+        if not summary_only and account_type != "all":
+            unknown_balance, unknown_activity = _unclassified(balance), _unclassified(activity)
+            if unknown_balance or unknown_activity:
+                unclassified.append(_row(person, unknown_balance, unknown_activity))
     if not summary_only:
         rows.sort(key=lambda row: (row.name, row.point_no, row.person_id))
-    summary = MonthSummary(
-        month=month,
-        count=len(rows),
-        total_amount=sum(row.amount or 0 for row in rows),
-        total_usage=sum(row.usage or 0 for row in rows),
-        total_balance=sum(row.total or 0 for row in rows),
-        processed_count=sum(row.amount is not None for row in rows),
-        observed_count=sum(row.observation_month == month for row in rows),
-        unknown_count=sum(row.balance_kind == "unobserved" for row in rows),
-        known_balance_count=sum(row.total is not None for row in rows),
-        active_count=sum(
-            bool(
-                row.activity_profile
-                and row.activity_profile.get("account_type") == "person"
-                and row.activity_profile.get("status") == "active"
-            )
-            for row in rows
-        ),
-        deactivated_count=sum(row.deactivated for row in rows),
-    )
-    teams = [] if summary_only else _teams(rows)
-    return Report(month, scope, account_type, operation_id, rows, summary, teams, unclassified)
+    return Report(month, scope, account_type, operation_id, rows, summary, [], unclassified)
 
 
 def report_cutoff(db: Session) -> int:
     """여러 조회에서 같은 불변 정정판을 사용하기 위한 작업 번호 상한."""
     return db.scalar(select(func.max(LedgerOperation.id))) or 0
+
+
+def report_reference(db: Session) -> tuple[int, list[str]]:
+    """작업 상한과 빈 팀까지 포함한 팀 이름을 같은 시점의 한 조회로 읽는다."""
+    latest = select(func.coalesce(func.max(LedgerOperation.id), 0).label("cutoff")).subquery()
+    rows = db.execute(
+        select(latest.c.cutoff, Team.name)
+        .select_from(latest)
+        .outerjoin(Team, true())
+        .order_by(Team.name)
+    ).all()
+    return rows[0].cutoff, [r.name for r in rows if r.name is not None]
 
 
 def report(
@@ -318,6 +345,7 @@ def report(
     *,
     all_events: list[Observation] | None = None,
     people: dict[int, Person] | None = None,
+    team_names: list[str] | None = None,
 ) -> Report:
     """화면·Excel 공통 계약. 금액/usage는 선택월 실제 월간 기록, 잔액은 선택한 관측 범위다.
 
@@ -328,7 +356,12 @@ def report(
     validate_month(month)
     if scope not in {"observed", "as_of"} or account_type not in {"person", "shared", "all"}:
         raise ValueError("올바른 잔액 범위와 계정 유형을 선택해 주세요.")
-    operation_id = report_cutoff(db) if operation_id is None else operation_id
+    if team_names is None:
+        latest, team_names = report_reference(db)
+        if operation_id is None:
+            operation_id = latest
+    elif operation_id is None:
+        operation_id = report_cutoff(db)
     if people is None:
         people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
     events = (
@@ -359,8 +392,10 @@ def report(
             person_id,
             team_name,
         )
-    result.active_teams = _teams(result.rows, active_only=True)
-    result.holding_teams = holdings.teams
+    unassigned = _unassigned_label(team_names)
+    result.teams = _teams(result.rows, unassigned)
+    result.active_teams = _teams(result.rows, unassigned, active_only=True)
+    result.holding_teams = result.teams if holdings is result else _teams(holdings.rows, unassigned)
     result.holding_unclassified_rows = holdings.unclassified_rows
     result.team_status_unknown_count = sum(
         row.provenance == "unobserved" or row.status not in {"active", "inactive"}

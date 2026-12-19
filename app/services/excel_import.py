@@ -98,8 +98,13 @@ def _build_row(columns: dict[str, int], values: list[str], number: int) -> Impor
     name = value("name")
     personal_no = value("personal_no")
     point_no = value("point_no")
-    if not name or not personal_no:
+    # 명시적인 합계 행만 제외한다. 식별자 일부나 금액만 남은 행은 전체 이관을 중단한다.
+    if not point_no and not personal_no and (name or value("team")) in {"합계", "소계", "총계"}:
         return None
+    if not name:
+        raise ValueError(f"{number}행: 이름이 없는 요청서 행이 있습니다.")
+    if not personal_no:
+        raise ValueError(f"{number}행: 개인번호가 없는 요청서 행이 있습니다.")
     if not point_no:
         raise ValueError(f"{number}행: 포인트번호가 없는 요청서 행이 있습니다.")
     try:
@@ -126,10 +131,11 @@ def read_rows(path: Path) -> list[ImportRow]:
     try:
         sheet = workbook.active
         if sheet is None:
-            return []
+            raise ValueError("요청서에 읽을 시트가 없습니다.")
+        # 오래된 dimension이 마지막 인원이나 금액 열을 가리지 않도록 실제 셀을 순회한다.
+        sheet.reset_dimensions()
         rows: list[ImportRow] = []
         columns: dict[str, int] = {}
-        found_person_header = False
         seen: dict[str, int] = {}
 
         for number, cells in enumerate(sheet.iter_rows(), 1):
@@ -142,7 +148,6 @@ def read_rows(path: Path) -> list[ImportRow]:
             if not columns:
                 columns = _find_columns(values)
                 if "name" in columns and "personal_no" in columns:
-                    found_person_header = True
                     if "point_no" not in columns:
                         raise ValueError("요청서에 포인트번호 열이 없습니다.")
                     if "amount" not in columns:
@@ -158,8 +163,10 @@ def read_rows(path: Path) -> list[ImportRow]:
                         )
                     seen[row.point_no] = number
                     rows.append(row)
-        if not found_person_header:
-            return []
+        if not columns:
+            raise ValueError("요청서에 이름·개인번호 열 제목이 없습니다.")
+        if not rows:
+            raise ValueError("요청서에 이관할 인원이 없습니다.")
         return rows
     finally:
         workbook.close()
@@ -215,10 +222,7 @@ def import_excel(db: Session, path: Path, month: str) -> ImportResult:
             )
             for row in imported
         ]
-        if records:
-            create_monthly_snapshot(db, month, records, source="legacy_import")
-        else:
-            db.commit()
+        create_monthly_snapshot(db, month, records, source="legacy_import")
         return ImportResult(
             month=month, created_persons=len(created), existing_persons=0, records=len(records)
         )

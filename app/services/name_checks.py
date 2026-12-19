@@ -53,6 +53,24 @@ def _anchor(row: RawRequestRow, *, roster: bool) -> tuple[str, ...] | None:
     return ("payment", *profile, amount, row.personal_no.strip())
 
 
+def _payment_differences(row: RawRequestRow, other: RawRequestRow) -> list[str]:
+    """포인트번호로 대응된 지급표도 다른 칸이 일치해야 한다. 금액 판독 실패는 불일치다."""
+    differences = []
+    if row.personal_no.strip() != other.personal_no.strip():
+        differences.append("개인번호")
+    if row.team.strip() != other.team.strip():
+        differences.append("팀")
+    if normalized_grade(row.grade) != normalized_grade(other.grade):
+        differences.append("계급")
+    try:
+        same_amount = parse_money(row.amount) == parse_money(other.amount)
+    except ValueError:
+        same_amount = False
+    if not same_amount:
+        differences.append("충전액")
+    return differences
+
+
 class _NameRead:
     """각 판독의 근거 그룹·이름별 후보와 중복 포인트번호를 색인한다."""
 
@@ -81,7 +99,7 @@ class _NameRead:
             return None
         return number if self.point_counts[number] == 1 else None
 
-    def exact_candidate(
+    def unique_candidate(
         self, row: RawRequestRow, anchor: tuple[str, ...], checked: "_NameRead"
     ) -> RawRequestRow | None:
         key = (*anchor, row.name.strip())
@@ -89,16 +107,8 @@ class _NameRead:
         if row.source_issue or len(self.names[key]) != 1 or len(candidates) != 1:
             return None
         other = candidates[0]
-        personal_no, checked_no = row.personal_no.strip(), other.personal_no.strip()
-        if personal_no and checked_no and personal_no != checked_no:
-            return None
         left, right = self.point(row), checked.point(other)
-        if (
-            other.source_issue
-            or left is None
-            or right is None
-            or (left and right and left != right)
-        ):
+        if other.source_issue or left is None or right is None or left != right:
             return None
         return other
 
@@ -154,13 +164,16 @@ def compare_name_reads(
     for row in original:
         anchor = _anchor(row, roster=roster)
         candidates = second.groups.get(anchor, []) if anchor is not None else []
-        if anchor is not None:
-            other = first.exact_candidate(row, anchor, second)
-            if other is not None:
+        other = first.unique_candidate(row, anchor, second) if anchor is not None else None
+        if anchor is not None and other is not None:
+            # 번호 없는 지급표는 이미 팀·계급·개인번호·금액으로 후보를 찾았다.
+            fields = _payment_differences(row, other) if anchor[0] == "point" else []
+            if not fields:
                 matched.add(id(other))
                 result.append(replace(row))
                 continue
-        if (
+            message = f"이름 재확인에서 {'·'.join(fields)} 판독이 일치하지 않습니다. 원본 사진과 두 판독을 대조하세요."
+        elif (
             anchor is not None
             and len(first.groups[anchor]) == len(candidates) == 1
             and row.name.strip() != candidates[0].name.strip()

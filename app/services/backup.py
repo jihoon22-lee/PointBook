@@ -15,13 +15,22 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
+
+from sqlalchemy import event
+from sqlalchemy.orm import Session, SessionTransaction
 
 from app.config import get_settings
 from app.db import current_database_path
+from app.logging import get_logger
 
 
 class BackupError(RuntimeError):
@@ -239,7 +248,11 @@ def _backup_database(
         os.replace(temporary, final)
         _sync_directory(backup_dir)
         record_recovery_status(source, "backup", "verified")
-        _prune(backup_dir, keep, owner, verified_new=final)
+        deferred = _deferred.get()
+        if deferred is None:
+            _prune(backup_dir, keep, owner, verified_new=final)
+        else:
+            deferred.append(_Retention(source, backup_dir, keep, owner))
         return final
     except Exception:
         if not final.exists():
@@ -284,6 +297,105 @@ def _prune(backup_dir: Path, keep: int, owner: str, *, verified_new: Path | None
     for old in verified[keep:]:
         old.unlink()
         old.with_suffix(".json").unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class _Retention:
+    source: Path
+    directory: Path
+    keep: int
+    owner: str
+
+
+_deferred: ContextVar[list[_Retention] | None] = ContextVar("backup_retention", default=None)
+_worker: ThreadPoolExecutor | None = None
+_guard = Lock()
+_queued: set[_Retention] = set()
+
+
+def _stamp(path: Path) -> tuple[tuple[int, ...], ...]:
+    """검증한 DB와 manifest가 삭제 직전에도 같은 파일인지 확인한다."""
+    return tuple(
+        (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        for s in (path.stat(), path.with_suffix(".json").stat())
+    )
+
+
+def _retire(job: _Retention) -> None:
+    with _guard:
+        _queued.discard(job)
+    try:
+        # 느린 해시 대조가 다음 변경·호스트 백업·복원을 막지 않게 한다.
+        backups = sorted(job.directory.glob(f"{job.owner}-*.db"), reverse=True)
+        if len(backups) <= job.keep:
+            return
+        verified = {}
+        for path in backups:
+            try:
+                stamp = _stamp(path)
+            except FileNotFoundError:
+                continue
+            if _is_owned_verified_backup(path, job.owner):
+                verified[path] = stamp
+        with job.source.with_name("." + job.source.name + ".backup.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if (
+                job.source.with_name("." + job.source.name + ".backup-owner").read_text().strip()
+                != job.owner
+            ):
+                return
+            unchanged = [p for p, s in verified.items() if _stamp(p) == s]
+            for old in unchanged[job.keep :]:
+                old.unlink()
+                old.with_suffix(".json").unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - 새 사본 검증은 완료됐다. 다음 백업에서 재시도한다.
+        get_logger().warning(
+            "이전 백업 보관 정리 실패(%s). 다음 백업에서 재시도합니다.", type(exc).__name__
+        )
+
+
+def _after_write(session: Session, transaction: SessionTransaction) -> None:
+    global _worker
+    if transaction.parent is not None:
+        return
+    for job in session.info.pop("backup_retention", ()):
+        try:
+            with _guard:
+                if job in _queued:
+                    continue
+                if _worker is None:
+                    _worker = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="backup-retention"
+                    )
+                _worker.submit(_retire, job)
+                _queued.add(job)
+        except Exception as exc:  # noqa: BLE001 - 이미 종료한 거래의 성공 여부를 바꾸지 않는다.
+            get_logger().warning(
+                "보관 정리 예약 실패(%s). 다음 백업에서 재시도합니다.", type(exc).__name__
+            )
+
+
+def shutdown_retention() -> None:
+    global _worker
+    with _guard:
+        worker, _worker = _worker, None
+    if worker is not None:
+        worker.shutdown(wait=True)
+
+
+def before_write(db: Session, create: Callable[[], Path | None]) -> Path | None:
+    """첫 쓰기 전에 검증 사본을 완성한다. 이전 사본 정리만 트랜잭션 종료 후 실행한다."""
+    jobs: list[_Retention] = []
+    context = _deferred.set(jobs)
+    try:
+        result = create()
+    finally:
+        _deferred.reset(context)
+    if jobs:
+        if not event.contains(db, "after_transaction_end", _after_write):
+            event.listen(db, "after_transaction_end", _after_write)
+        db.info.setdefault("backup_retention", set()).update(jobs)
+    return result
 
 
 def backup_database(

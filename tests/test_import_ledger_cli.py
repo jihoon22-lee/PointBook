@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -96,7 +97,7 @@ def test_cli_serializes_analysis_and_apply_against_competing_writes(monkeypatch,
 
     def competing_write_is_blocked(phase):
         with (
-            sqlite3.connect(database_path, timeout=0) as competing,
+            closing(sqlite3.connect(database_path, timeout=0)) as competing,
             pytest.raises(sqlite3.OperationalError, match="locked"),
         ):
             competing.execute("BEGIN IMMEDIATE")

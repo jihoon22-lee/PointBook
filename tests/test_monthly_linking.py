@@ -63,6 +63,7 @@ def test_duplicate_names_require_choice_and_link_preserves_master_and_request(au
     assert "현재 팀" in linked.text and "이번 입력값" in linked.text
     assert second.team.name == "현재 팀" and second.grade == "소방위"
     assert values["amount_0"] == "100" and values["carry_0"] == ""
+    assert "이전 입력" in linked.text and "999" in linked.text
     assert values["note_0"] == "\n첫째\n\n둘째\n"
     assert "1팀" in values["source_line_0"]
     resumed = auth_client.get("/drafts/" + values["draft_id"])

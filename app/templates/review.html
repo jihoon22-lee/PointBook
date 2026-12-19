@@ -10,16 +10,16 @@
     <small class="carry-error" {% if not state.message %}hidden{% endif %}>{{ state.message }}</small>
   </div>
 {% endmacro %}
-{% macro profile_choices(row, field) %}
-  {% set difference = profile_differences.get(row.row_id, {}).get(field) %}
-  {% if difference %}
+{% macro profile_choices(row, field, difference) %}
+  {% set key = row.row_id ~ ':' ~ field %}
+  {% set selected = (pending_choices|default({})).get(key) %}
   <div class="profile-choices" role="group" aria-label="{{ row.name }} {{ {'name':'이름','personal_no':'개인번호','team':'팀','grade':'계급','account_type':'유형'}[field] }} 선택">
+    {% if selected %}<input type="hidden" name="pending_choice_{{ key }}" value="{{ selected }}">{% endif %}
     {% for choice, label in [('current','현재 등록값'),('incoming','이번 입력값')] %}
     <button type="submit" class="btn btn-sm profile-choice{% if difference.choice == choice %} is-selected{% endif %}" formaction="/monthly/choose" name="profile_choice" value="{{ row.row_id }}:{{ field }}:{{ choice }}" formnovalidate aria-pressed="{{ 'true' if difference.choice == choice else 'false' }}" {% if difference.pending %}data-choice-pending="yes"{% endif %} {% if choice == 'incoming' and not difference.incoming_allowed %}disabled{% endif %}><span>{{ label }}</span><strong>{% if field == 'account_type' %}{{ {'person':'일반','shared':'공용'}.get(difference[choice], difference[choice]) or '(비어 있음)' }}{% else %}{{ difference[choice] or '(비어 있음)' }}{% endif %}</strong></button>
     {% endfor %}
     {% if not difference.incoming_allowed %}<small>유형 변경은 인원 편집에서 진행하세요.</small>{% endif %}
   </div>
-  {% endif %}
 {% endmacro %}
 <h1>요청서 검수 · 확정</h1>
 {% if notice %}<p class="alert alert-success" role="status">{{ notice }}</p>{% endif %}
@@ -28,9 +28,10 @@
 {% if pending_links %}<p class="alert alert-warning" role="status">인원 연결 확인 {{ pending_links|length }}명: 이름·개인번호 중복 또는 일치하지 않는 행만 확인하세요. 신규 포인트번호 입력 전에는 초안으로 보관할 수 있습니다.</p>{% endif %}
 <p class="muted">이름과 개인번호가 모두 일치하는 기존 인원은 자동으로 연결합니다. 연결 변경에서 다른 인원을 선택할 수 있습니다. 신규 포인트번호는 외부 시스템에서 발급받습니다.</p>
 {% if pending_profiles %}<p class="alert alert-warning" role="status">인원 정보 확인 {{ pending_profiles|length }}명: 현재 등록값과 이번 입력값 중 사용할 값을 선택하세요. 확인을 마치면 변경 예상을 다시 계산합니다.</p>{% endif %}
+{% if choice_warning %}<p class="alert alert-warning" role="status">{{ choice_warning }}</p>{% endif %}
 <p class="muted">목록을 수정하면 <strong>수정 내용 재검수</strong>를 눌러 변경 예상을 확인하세요. 자동 연결은 입력한 이월을 유지하며, 연결 대상을 바꾸면 이월 잔액을 다시 입력합니다.</p>
 
-<form method="post" action="/monthly/confirm" id="review-form" data-carry-max="{{ max_carry }}">
+<form method="post" action="/monthly/confirm" id="review-form" enctype="multipart/form-data" data-carry-max="{{ max_carry }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token|default('') }}">
   <input type="hidden" name="draft_id" value="{{ draft_id|default('') }}">
   <input type="hidden" name="draft_version" value="{{ draft_version|default('') }}">
@@ -57,6 +58,15 @@
 
   <div class="card">
     <h2>요청서 인원 ({{ rows|length }}명) <button type="button" class="btn btn-sm" id="add-row">행 추가</button></h2>
+    {% if profile_differences.values()|select|list %}
+    <div id="profile-batch" class="toolbar" {% if not pending_choices %}hidden{% endif %}>
+      <label><input type="checkbox" id="collect-choices" {% if pending_choices %}checked{% endif %}> 여러 항목 모아 선택</label>
+      <button type="submit" id="apply-choices" class="btn btn-primary" formaction="/monthly/choose" name="apply_choices" value="yes" formnovalidate>선택 내용 일괄 검수</button>
+      <button type="button" id="discard-choices" class="btn" hidden>모은 선택 취소</button>
+      <span id="choice-count" role="status">검수 전 선택 {{ pending_choices|default({})|length }}건</span>
+      <p class="muted">선택한 항목을 다시 누르면 취소할 수 있습니다. 인원 정보는 월간 확정 때 반영됩니다.</p>
+    </div>
+    {% endif %}
     <div class="table-wrap">
       <div class="input-tools toolbar">
         <label><input type="checkbox" id="focus-input"> 잔액·금액 집중 보기</label>
@@ -68,19 +78,24 @@
         <p id="carry-confirm-reason" class="alert-error" role="status" {% if not carry_counts.error %}hidden{% endif %}>이월 잔액 오류 {{ carry_counts.error }}건을 수정해야 확정할 수 있습니다.</p>
         <p class="muted">필터로 숨긴 행도 전체 저장·검증·확정 대상입니다. 이월 칸에서 Enter를 누르면 다음 잔액으로 이동합니다.</p>
       </div>
-      <table id="rows" class="review-input-table">
+      <table id="rows" class="review-input-table{% if rows|length >= 100 %} large-list{% endif %}">
         <thead><tr><th>이름</th><th>개인번호</th><th>포인트번호</th><th>팀</th><th>계급</th><th class="money-carry">이월 잔액</th><th class="money-amount">충전액</th><th>비고</th><th>유형</th><th>행 관리</th></tr></thead>
         <tbody>
         {% for row in rows %}
           {% set row_index = loop.index0 %}
           {% set row_change = row_changes.get(row.point_no|point_key,{}) %}
           {% set row_state = row_states.get(row.row_id, 'pending') %}
-          <tr class="review-row-{{ row_state }}" data-link-status="{{ row_state }}" data-action="{{ row_change.get('action','') }}" data-team-changed="{{ 'yes' if row_change.get('team_changed') or profile_differences.get(row.row_id, {}).get('team') else 'no' }}" data-profile-changed="{{ 'yes' if row_change.get('profile_changed') or profile_differences.get(row.row_id) else 'no' }}" data-row-id="{{ row.row_id }}" data-original-order="{{ loop.index0 }}" data-has-error="{{ 'yes' if errors.get(row.row_id) else 'no' }}">
+          {% set differences = profile_differences.get(row.row_id, {}) %}
+          <tr class="review-row-{{ row_state }}" data-link-status="{{ row_state }}" data-action="{{ row_change.get('action','') }}" data-team-changed="{{ 'yes' if row_change.get('team_changed') or differences.get('team') else 'no' }}" data-profile-changed="{{ 'yes' if row_change.get('profile_changed') or differences else 'no' }}" data-row-id="{{ row.row_id }}" data-original-order="{{ loop.index0 }}" data-has-error="{{ 'yes' if errors.get(row.row_id) else 'no' }}">
             <td class="person-link-cell">
               {% for field in ['row_id','source_issue','source_line','link_state','profile_review'] %}<input type="hidden" data-field="{{ field }}" name="{{ field }}_{{ row_index }}" value="{{ row[field] }}">{% endfor %}
               {% if row.source_warning %}<input type="hidden" data-field="source_warning" name="source_warning_{{ row_index }}" value="{{ row.source_warning }}">{% endif %}
-              <div class="person-name"><input type="text" data-field="name" name="name_{{ row_index }}" value="{{ row.name }}" class="row-input" aria-label="{{ loop.index }}행 이름"><span class="badge link-state-{{ row_state }}">{{ {'auto':'자동 연결','manual':'직접 연결','pending':'연결 확인','new':'신규'}[row_state] }}</span></div>
-              {{ profile_choices(row, 'name') }}
+              <div class="person-name">
+                {% if '\n' in row.name or '\r' in row.name %}<textarea data-field="name" name="name_{{ row_index }}" rows="2" class="row-input" aria-label="{{ loop.index }}행 이름">
+{{ row.name }}</textarea>{% else %}<input type="text" data-field="name" name="name_{{ row_index }}" value="{{ row.name }}" class="row-input" aria-label="{{ loop.index }}행 이름">{% endif %}
+                <span class="badge link-state-{{ row_state }}">{{ {'auto':'자동 연결','manual':'직접 연결','pending':'연결 확인','new':'신규'}[row_state] }}</span>
+              </div>
+              {% if 'name' in differences %}{{ profile_choices(row, 'name', differences.name) }}{% endif %}
               {% if row.source_warning %}<small class="name-review-warning">{{ row.source_warning }}</small>{% endif %}
               <details class="person-link-editor" {% if row_state == 'pending' %}open{% endif %}>
                 <summary>{{ '기존 인원 연결' if row_state in ['pending','new'] else '연결 변경' }}</summary>
@@ -111,14 +126,22 @@
               {% set previous = prev_totals.get(normalized) if row_state in ['auto','manual'] else none %}
               {% set state = row_carry_states[row.row_id] %}
               <div class="carry-control">
+                {% if '\n' in row.carry or '\r' in row.carry %}<textarea data-field="carry" name="carry_{{ row_index }}" rows="2" class="row-input" aria-label="{{ row_index + 1 }}행 이월 잔액" aria-describedby="carry-help-row-{{ row.row_id }}" aria-invalid="true" data-previous-total="{{ previous if previous is not none else '' }}" required>
+{{ row.carry }}</textarea>{% else %}
                 <input type="text" data-field="carry" name="carry_{{ row_index }}" value="{{ row.carry }}" class="row-input" aria-label="{{ row_index + 1 }}행 이월 잔액" aria-describedby="carry-help-row-{{ row.row_id }}" aria-invalid="{{ 'true' if state.status == 'error' else 'false' }}" inputmode="numeric" placeholder="이월 잔액 입력" data-previous-total="{{ previous if previous is not none else '' }}" required>
+                {% endif %}
                 {{ carry_help('row-' ~ row.row_id, state, previous, row.name) }}
               </div>
+              {% elif '\n' in row[field] or '\r' in row[field] %}<textarea data-field="{{ field }}" name="{{ field }}_{{ row_index }}" rows="2" class="row-input" aria-label="{{ row_index + 1 }}행 {{ label }}">
+{{ row[field] }}</textarea>
               {% else %}
               <input type="text" data-field="{{ field }}" name="{{ field }}_{{ row_index }}" value="{{ row[field] }}" class="row-input" aria-label="{{ row_index + 1 }}행 {{ label }}" {% if field == 'amount' %}inputmode="numeric"{% endif %} {% if field == 'point_no' %}placeholder="포인트번호"{% endif %}>
               {% endif %}
+              {% if field in ['personal_no','point_no'] and field in row.source_cells and not row[field].lstrip().startswith('=') %}
+              <label class="cell-check"><input type="checkbox" name="confirm_{{ field }}_{{ row_index }}" data-field="confirm_{{ field }}" value="yes"> 원본과 대조해 앞자리 0을 포함한 {{ label }} 확인</label>
+              {% endif %}
               {% if field == 'personal_no' and tenures.get(row.row_id) %}<small class="tenure-reference">재직 기간: {{ tenures[row.row_id] }}</small>{% endif %}
-              {{ profile_choices(row, field) }}
+              {% if field in differences %}{{ profile_choices(row, field, differences[field]) }}{% endif %}
             </td>
             {% endfor %}
             <td><button type="button" class="btn btn-sm btn-danger row-del">삭제</button></td>
@@ -188,6 +211,7 @@
 <script src="/static/js/review.js?v={{ version }}" defer></script>
 <script src="/static/js/drafts.js?v={{ version }}" defer></script>
 <script src="/static/js/review-input.js?v={{ version }}" defer></script>
+<script src="/static/js/review-choices.js?v={{ version }}" defer></script>
 <script src="/static/js/review-position.js?v={{ version }}" defer></script>
 <script src="/static/js/review-header.js?v={{ version }}" defer></script>
 {% endblock %}

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import closing
@@ -10,19 +11,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.orm import Session, joinedload
 
 from app.db import current_database_path
-from app.models import BalanceAdjustment, BalanceRecord, Person
+from app.models import BalanceAdjustment, BalanceRecord, BalanceRevision, Person
 from app.services.backup import BackupError, _atomic_json, _fsync, _sync_directory, copy_database
 from app.services.dates import validate_month
-from app.services.history import preserve_revision, record_data
+from app.services.history import monthly_profile, preserve_revision, record_data
 from app.services.identifiers import format_point_no
 from app.services.ledger import (
     LedgerConflict,
     LedgerPlan,
-    _ensure_original,
     _reason,
     add_operation,
     ledger_version,
@@ -60,6 +60,85 @@ def person_labels(db: Session, person_ids: set[int]) -> dict[int, str]:
     return {person_id: person_label(people.get(person_id), person_id) for person_id in person_ids}
 
 
+def _matches_observation(stored: str, current: datetime | None) -> bool:
+    # 구버전 SQLite와 JSON은 초 이하 0 및 날짜·시간 구분자 표기가 다를 수 있다.
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?", stored
+    ):
+        return False
+    try:
+        return datetime.fromisoformat(stored) == current
+    except ValueError:
+        return False
+
+
+def _distinct_values(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("중복된 정정판 항목이 있습니다.")
+    return fields
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError("올바르지 않은 숫자입니다.")
+
+
+def _parse_record(data: str) -> Any:
+    # SQLite는 중복 키의 첫 값, 기본 JSON 디코더는 마지막 값을 반환한다.
+    return json.loads(data, object_pairs_hook=_distinct_values, parse_constant=_invalid_constant)
+
+
+def _matches_revision(
+    record: BalanceRecord, version: int, data_json: str, calculated: dict[str, Any]
+) -> bool:
+    if version != record.version:
+        return False
+    try:
+        data = _parse_record(data_json)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("profile"), dict):
+        return False
+    # 이전 이관본에 보존된 마스터 상태도 원장과 같은 월별 지급 기준으로 해석한다.
+    data["profile"] = monthly_profile(data["profile"], record.amount, record.provenance)
+    for key, value in record_data(record).items():
+        if key not in data or type(data[key]) is not type(value):
+            return False
+        if data[key] == value:
+            continue
+        if key == "observed_at" and _matches_observation(data[key], record.observed_at):
+            continue
+        # 원장의 계산값만 잘못됐다면 불변 정정판이 재계산 결과와 일치할 수 있다.
+        if key not in {"total", "usage"} or data[key] != calculated.get(key):
+            return False
+    return True
+
+
+def _check_latest_revisions(
+    db: Session, records: list[BalanceRecord], people: dict[int, Person], report: IntegrityReport
+) -> None:
+    pending = {record.id: record for record in records}
+    calculated = {change["record_id"]: change["after"] for change in report.record_changes}
+    latest = select(BalanceRevision.record_id, func.max(BalanceRevision.version)).group_by(
+        BalanceRevision.record_id
+    )
+    revisions = select(
+        BalanceRevision.record_id, BalanceRevision.version, BalanceRevision.data_json
+    ).where(tuple_(BalanceRevision.record_id, BalanceRevision.version).in_(latest))
+    for record_id, version, data_json in db.execute(revisions.execution_options(yield_per=500)):
+        record = pending.pop(record_id, None)
+        if record is not None and not _matches_revision(
+            record, version, data_json, calculated.get(record_id, {})
+        ):
+            label = person_label(people.get(record.person_id), record.person_id)
+            report.blocking.append(
+                f"{record.snapshot.month} {label}의 최신 정정판과 월별 기록이 일치하지 않습니다."
+            )
+    for record in pending.values():
+        label = person_label(people.get(record.person_id), record.person_id)
+        report.blocking.append(f"{record.snapshot.month} {label}의 정정판이 없습니다.")
+
+
 def inspect_ledger(db: Session) -> IntegrityReport:
     report = IntegrityReport(version=ledger_version(db))
     if db.execute(text("PRAGMA integrity_check")).scalars().all() != ["ok"]:
@@ -81,7 +160,7 @@ def inspect_ledger(db: Session) -> IntegrityReport:
             report.unknown_history += 1
         try:
             validate_month(record.snapshot.month)
-            if not isinstance(json.loads(record.profile_data), dict):
+            if not isinstance(_parse_record(record.profile_data), dict):
                 raise TypeError
         except (ValueError, TypeError):
             label = person_label(people.get(record.person_id), record.person_id)
@@ -158,6 +237,7 @@ def inspect_ledger(db: Session) -> IntegrityReport:
             report.issues.append(
                 f"{person_label(person, person_id)}: 현재 잔액이 마지막 유효 관측과 다릅니다."
             )
+    _check_latest_revisions(db, records, people, report)
     if ledger_version(db) != report.version:
         raise LedgerConflict("검사 중 다른 작업이 반영되었습니다. 다시 검사하세요.")
     return report
@@ -174,7 +254,7 @@ def repair_plan(
     report = report if report is not None else inspect_ledger(db)
     if report.blocking:
         raise ValueError(
-            "구조·월·당시 정보 오류는 자동 계산 복구 대상이 아닙니다. 별도 정정/복원을 검토하세요."
+            "구조·월·당시 정보·정정판 오류는 자동 계산 복구 대상이 아닙니다. 별도 정정/복원을 검토하세요."
         )
     if not report.record_changes and not report.current_changes:
         raise ValueError("계산 필드 복구 대상이 없습니다.")
@@ -241,9 +321,8 @@ def apply_repair(db: Session, plan: LedgerPlan, token: str, actor_id: int) -> st
     )
     for change in plan.changes:
         record = db.get(BalanceRecord, change["record_id"])
-        if record is None:
+        if record is None or record_data(record) != change["before"]:
             raise LedgerConflict("복구 대상이 변경되었습니다.")
-        _ensure_original(db, record)
         record.total = change["after"]["total"]
         record.usage = change["after"]["usage"]
         record.version = change["after"]["version"]

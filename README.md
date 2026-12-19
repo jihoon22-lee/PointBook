@@ -9,9 +9,10 @@
 - [아키텍처 문서](docs/architecture.md) — 기술 스택, 모듈 구조, 데이터 모델, 핵심 로직·흐름 다이어그램
 - [사용 가이드](docs/usage-guide.md) — 매달 요청서 처리 업무 흐름, 실기기 접속, 실사용 체크리스트
 - [변경 이력](CHANGELOG.md) — 버전별 변경 사항
+- [사진 인식 오프라인 평가](docs/recognition-evaluation.md) — 합성 요청서 생성과 로컬 판독 결과 채점
 - [개발 에이전트 작업 안내](docs/agent-workflow.md) — 지침·skills, 격리 검증, 운영 명령 구분
 
-현재 버전: **v1.8.2**
+현재 버전: **v1.8.3**
 
 ## 주요 기능
 

@@ -11,8 +11,7 @@ from app.models import BalanceRecord, BalanceRevision, MonthlySnapshot, Person, 
 from tests.monthly_helpers import review_fields
 
 
-@pytest.mark.parametrize("population", [200, 1000])
-def test_final_workflow_scale_has_bounded_queries_and_response(auth_client, db, population):
+def seed_workflow(auth_client, db, population):
     people = []
     profiles = {}
     for index in range(1, population + 1):
@@ -109,6 +108,12 @@ def test_final_workflow_scale_has_bounded_queries_and_response(auth_client, db, 
     data["csrf_token"] = re.search(
         r'name="csrf_token" value="([^"]+)"', auth_client.get("/monthly").text
     ).group(1)
+    return data
+
+
+@pytest.mark.parametrize("population", [200, 1000])
+def test_final_workflow_scale_has_bounded_queries_and_response(auth_client, db, population):
+    data = seed_workflow(auth_client, db, population)
     count = 0
 
     def capture(_connection, _cursor, statement, _parameters, _context, _many):

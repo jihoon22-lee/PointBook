@@ -22,12 +22,12 @@ from app.models import (
 )
 from app.services.absent_carries import matches_binding
 from app.services.balance import compute_total, previous_totals
-from app.services.carry_inputs import parse_carry_input
+from app.services.carry_inputs import carry_input_state, parse_carry_input
 from app.services.dates import current_month, validate_month
 from app.services.identifiers import format_point_no, normalize_point_no
 from app.services.import_notes import normalize_notice
 from app.services.parsing import MAX_REQUEST_ROWS, ROW_FIELDS, RawRequestRow, stored_row
-from app.services.request_profiles import prepare, reset_target
+from app.services.request_profiles import decode, prepare, reset_target
 from app.services.sync import ABSENT_ACTIONS, ACTION_DEACTIVATED, RequestRow, SyncAnalysis, analyze
 from app.services.validation import (
     parse_balance,
@@ -63,27 +63,21 @@ class Review:
     linked_people: dict[str, int] = field(default_factory=dict)
 
 
+_ROW_FORM_FIELD = re.compile(
+    r"(?:point_no|personal_no|name|team|grade|amount|note|account_type|carry|row_id)_([0-9]+)"
+)
+
+
 def raw_rows_from_form(form: FormData, *, clear_source_issues: bool = False) -> list[RawRequestRow]:
-    indices = sorted(
-        {
-            int(match.group(1))
-            for key in form
-            if (
-                match := re.fullmatch(
-                    r"(?:point_no|personal_no|name|team|grade|amount|note|account_type|carry|row_id)_([0-9]+)",
-                    key,
-                )
-            )
-        }
-    )
+    indices = sorted({int(match[1]) for key in form if (match := _ROW_FORM_FIELD.fullmatch(key))})
     if len(indices) > MAX_REQUEST_ROWS:
         raise ValueError(f"요청서는 최대 {MAX_REQUEST_ROWS}행까지 처리할 수 있습니다.")
     rows = []
     for i in indices:
         values = {key: str(form.get(f"{key}_{i}", "")) for key in ROW_FIELDS}
-        values["account_type"] = str(form.get(f"account_type_{i}", ""))
         row = RawRequestRow(
             **values,
+            source_cells=(),
             carry=str(form.get(f"carry_{i}", "")),
             link_state=str(form.get(f"link_state_{i}", "")),
             profile_review=str(form.get(f"profile_review_{i}", "")),
@@ -316,7 +310,7 @@ def _resolve_raw_row(
     result: Review,
     request_points: set[str],
 ) -> None:
-    by_name, by_personal, by_identity, by_point = indexes
+    _, _, by_identity, by_point = indexes
     identity = (raw.name.strip(), raw.personal_no.strip(), raw.account_type)
     exact = by_identity.get(identity, []) if all(identity) else []
     signature = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
@@ -327,27 +321,46 @@ def _resolve_raw_row(
     if raw.link_state == "new" and linked_person:
         result.errors[raw.row_id] = "이미 등록된 포인트번호입니다. 기존 인원을 연결하세요."
         result.error_fields[raw.row_id] = f"point_no_{raw_index}"
+    # 발급 전 첫 입력과 이미 발급된 신규 계정의 변경을 구분한다.
+    if raw.profile_review.startswith("issued:"):
+        # 입력 중인 오류 원문은 자동 저장한다. 유효한 금액으로 다른 인원에게 넘기지 않는다.
+        if (
+            raw.profile_review != f"issued:{point}:{signature}" or linked_person
+        ) and carry_input_state(raw.carry).status != "error":
+            raw.carry = ""
+        raw.profile_review = ""
     if linked_person and raw.link_state != "new":
-        result.linked_people[raw.row_id] = linked_person.id
-        differences = prepare(raw, linked_person)
-        result.profile_differences[raw.row_id] = differences
-        if any(diff["pending"] for diff in differences.values()):
-            result.pending_profiles[raw.row_id] = "기존 정보와 다른 항목의 값을 선택하세요."
-        result.row_states[raw.row_id] = "auto" if raw.link_state.startswith("auto:") else "manual"
+        try:
+            differences = prepare(raw, linked_person)
+        except ValueError as exc:
+            reset_target(raw)
+            raw.point_no, raw.link_state, raw.carry = "", "manual", ""
+            result.errors[raw.row_id] = str(exc)
+            result.error_fields[raw.row_id] = f"point_no_{raw_index}"
+            result.row_states[raw.row_id] = "pending"
+        else:
+            result.linked_people[raw.row_id] = linked_person.id
+            result.profile_differences[raw.row_id] = differences
+            if any(diff["pending"] for diff in differences.values()):
+                result.pending_profiles[raw.row_id] = "기존 정보와 다른 항목의 값을 선택하세요."
+            result.row_states[raw.row_id] = (
+                "auto" if raw.link_state.startswith("auto:") else "manual"
+            )
     else:
         if raw.profile_review:
+            old = decode(raw)
+            if point and old and old["point_no"] == point:
+                raw.point_no, raw.link_state, point = "", "manual", ""
             reset_target(raw)
             raw.carry = ""
+        if (
+            point
+            and not linked_person
+            and identity[0]
+            and (identity[1] or raw.account_type == "shared")
+        ):
+            raw.profile_review = f"issued:{point}:{signature}"
         result.row_states[raw.row_id] = "new" if raw.link_state == "new" or point else "pending"
-    matches = {p.id: p for p in by_name.get(raw.name.strip(), [])}
-    matches.update({p.id: p for p in by_personal.get(raw.personal_no.strip(), [])})
-    result.candidates[raw.row_id] = [
-        {
-            "value": f"{p.id}:{p.version}",
-            "label": f"{p.name} · {p.team.name if p.team else '팀 없음'} · {p.personal_no or '-'} · {p.point_no} · {'재직' if p.status == 'active' else '비재직'} · {'공용' if p.account_type == 'shared' else '일반'}",
-        }
-        for p in matches.values()
-    ]
     if not raw.point_no.strip() and not raw.source_issue:
         result.pending_links[raw.row_id] = (
             "동일 이름·개인번호: 인원 선택"
@@ -358,6 +371,21 @@ def _resolve_raw_row(
         )
 
 
+def _candidates(
+    result: Review, by_name: dict[str, list[Person]], by_personal: dict[str, list[Person]]
+) -> None:
+    for raw in result.raw_rows:
+        matches = {p.id: p for p in by_name.get(raw.name.strip(), [])}
+        matches.update({p.id: p for p in by_personal.get(raw.personal_no.strip(), [])})
+        result.candidates[raw.row_id] = [
+            {
+                "value": f"{p.id}:{p.version}",
+                "label": f"{p.name} · {p.team.name if p.team else '팀 없음'} · {p.personal_no or '-'} · {p.point_no} · {'재직' if p.status == 'active' else '비재직'} · {'공용' if p.account_type == 'shared' else '일반'}",
+            }
+            for p in matches.values()
+        ]
+
+
 def _validate_raw_rows(raw_rows: list[RawRequestRow], result: Review) -> None:
     ids: set[str] = set()
     points: dict[str, str] = {}
@@ -365,6 +393,8 @@ def _validate_raw_rows(raw_rows: list[RawRequestRow], result: Review) -> None:
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", raw.row_id) or raw.row_id in ids:
             result.errors[f"row-{index}"] = f"{index}행: 행 ID가 잘못되었거나 중복되었습니다."
         ids.add(raw.row_id)
+        if raw.row_id in result.errors:
+            continue
         try:
             if not raw.point_no.strip() and not raw.source_issue:
                 result.error_fields[raw.row_id] = f"point_no_{index - 1}"
@@ -427,7 +457,7 @@ def _apply_analysis_and_warnings(
     by_point: dict[str, Person],
     expected_count: str,
     expected_amount: str,
-) -> bool:
+) -> None:
     try:
         result.analysis = analyze(db, result.rows)
     except ValueError as exc:
@@ -437,7 +467,7 @@ def _apply_analysis_and_warnings(
             if type_target and type_target.account_type != row.account_type:
                 result.error_fields["analysis"] = f"account_type_{index}"
                 break
-        return False
+        return
     # apply_analysis와 같은 규칙: 확정 때 자동 생성될 미등록 팀을 미리 알린다.
     known_teams = set(db.scalars(select(Team.name)))
     result.new_teams = sorted(
@@ -476,7 +506,6 @@ def _apply_analysis_and_warnings(
             f"요청서에서 빠진 일반 인원 {deactivated}명이 비재직 후보입니다. 인식 누락이나 부분 요청서가 아닌지 확인하세요."
         )
     _check_expected_totals(result, expected_count, expected_amount)
-    return True
 
 
 def _sign_review(
@@ -512,6 +541,7 @@ def review_rows(
     expected_amount: str = "",
     *,
     import_notice: str = "",
+    preview: bool = True,
 ) -> Review:
     # 제출 원문은 재전송 대조에도 쓰므로 보완은 복사본에만 적용한다.
     raw_rows = [replace(raw) for raw in raw_rows]
@@ -528,6 +558,30 @@ def review_rows(
     indexes = _build_people_indexes(people)
     request_points: set[str] = set()
     for raw_index, raw in enumerate(raw_rows):
+        multiline = next(
+            (
+                key
+                for key in (
+                    "name",
+                    "personal_no",
+                    "point_no",
+                    "team",
+                    "grade",
+                    "carry",
+                    "amount",
+                    "account_type",
+                )
+                if "\n" in getattr(raw, key) or "\r" in getattr(raw, key)
+            ),
+            None,
+        )
+        if multiline:
+            result.errors[raw.row_id] = (
+                f"{raw_index + 1}행: 비고 외의 칸은 한 줄로 입력하세요. 원문과 대조한 뒤 줄바꿈을 수정하세요."
+            )
+            result.error_fields[raw.row_id] = f"{multiline}_{raw_index}"
+            result.row_states[raw.row_id] = "pending"
+            continue
         _resolve_raw_row(raw_index, raw, indexes, result, request_points)
     month_error = new_month_error(db, month, request_points)
     if month_error:
@@ -535,21 +589,30 @@ def review_rows(
         result.error_fields["month"] = "month"
     if not raw_rows:
         result.errors["rows"] = "인원 행이 없습니다."
-    # 일부 행이 아직 미연결이어도 연결된 인원의 참고 잔액을 표시한다.
-    # 전체 인원 동기화 분석은 모든 행의 검증 이후에만 실행한다.
+    _validate_raw_rows(raw_rows, result)
+    if not result.errors:
+        _apply_analysis_and_warnings(db, month, result, indexes[3], expected_count, expected_amount)
+    # 저장 후 리디렉션할 때는 다음 GET이 화면용 후보와 참고 잔액을 읽는다.
+    # 즉시 보여 줄 오류가 있으면 연결된 행의 참고값도 빠뜨리지 않는다.
+    display = preview or bool(result.errors)
+    if display:
+        _candidates(result, indexes[0], indexes[1])
     if not month_error and people:
-        totals = previous_totals(db, month)
+        targets = (
+            None
+            if display
+            else [
+                p.id
+                for p in people
+                if p.account_type == "person" and p.point_no not in request_points
+            ]
+        )
+        totals = previous_totals(db, month, targets) if targets is None or targets else {}
         result.prev_totals = {
             person.point_no: totals[person.id] for person in people if person.id in totals
         }
-    _validate_raw_rows(raw_rows, result)
-    if result.errors:
-        return result
-    if not _apply_analysis_and_warnings(
-        db, month, result, indexes[3], expected_count, expected_amount
-    ):
-        return result
-    _sign_review(db, month, raw_rows, expected_count, expected_amount, import_notice, result)
+    if not result.errors:
+        _sign_review(db, month, raw_rows, expected_count, expected_amount, import_notice, result)
     return result
 
 

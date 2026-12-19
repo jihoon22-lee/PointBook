@@ -75,6 +75,21 @@ class AbsentCarries:
     preserved: list[str]
 
 
+def prior_row_carry(row: dict[str, str], month: str, value: str) -> str:
+    """대상이 달라진 요청 행의 이월도 기존 보존 목록에서만 확인한다."""
+    return str(
+        _serializer("monthly-absent-preserved-v1").dumps(
+            {
+                "point_no": row.get("point_no", ""),
+                "name": row.get("name", ""),
+                "month": month,
+                "value": value,
+                "reason": "연결 대상이나 인원 정보가 달라져 다시 입력이 필요한 금액",
+            }
+        )
+    )
+
+
 def reconcile(
     month: str,
     changes: list[PersonChange] | None,

@@ -3,6 +3,7 @@
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -16,11 +17,14 @@ from app.services.absent_carries import (
     bindings_from_form,
     preserved_entries,
     preserved_from_form,
+    prior_row_carry,
     reconcile,
 )
+from app.services.carry_inputs import carry_input_state
 from app.services.import_notes import normalize_notice
 from app.services.ledger import ledger_version, start_write, validate_request_key
 from app.services.parsing import MAX_REQUEST_ROWS, RawRequestRow, stored_row
+from app.services.request_profiles import ManualLink, decode, pending_from_form, select_profiles
 from app.services.review import (
     Review,
     carry_values,
@@ -29,6 +33,7 @@ from app.services.review import (
     raw_rows_from_form,
     review_rows,
 )
+from app.services.review_cells import original_cells, protect_sheet
 from app.services.roster_recovery import can_recover_roster, recover_roster
 
 MAX_DRAFT_BYTES = 16 * 1024 * 1024
@@ -58,11 +63,12 @@ def draft_payload(
         raise DraftError("입력 출처를 확인해 주세요.")
     if len(rows) > MAX_REQUEST_ROWS or len(month) > 20:
         raise DraftError("초안의 월·행 수 범위를 확인해 주세요.")
-    if any(len(value) > 20_000 for row in rows for value in stored_row(row).values()):
+    stored = [stored_row(row) for row in rows]
+    if any(len(value) > 20_000 for row_data in stored for value in row_data.values()):
         raise DraftError("초안 셀의 원문 길이 한도를 넘었습니다.", 413)
-    value = {
+    value: dict[str, Any] = {
         "month": month,
-        "rows": [stored_row(row) for row in rows],
+        "rows": stored,
         "deactivated": deactivated or {},
         "absent_bindings": absent_bindings or {},
         "preserved_absent_carries": preserved_absent_carries or [],
@@ -72,6 +78,8 @@ def draft_payload(
         "review_token": review_token,
         "import_notice": normalize_notice(import_notice),
     }
+    if source == "xlsx":
+        value["cell_checks"] = original_cells(rows)
     if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_DRAFT_BYTES:
         raise DraftError(
             "초안이 저장 한도(16MB)를 넘었습니다. 원문 길이와 행 수를 확인해 주세요.", 413
@@ -80,7 +88,7 @@ def draft_payload(
 
 
 def payload_from_form(form: FormData) -> dict[str, Any]:
-    return draft_payload(
+    payload = draft_payload(
         str(form.get("month", "")),
         raw_rows_from_form(form),
         deactivated=deactivated_from_form(form),
@@ -92,6 +100,10 @@ def payload_from_form(form: FormData) -> dict[str, Any]:
         review_token=str(form.get("review_token", "")),
         import_notice=str(form.get("import_notice", "")),
     )
+    pending = pending_from_form(form)
+    if pending:
+        payload["pending_choices"] = pending
+    return payload
 
 
 def parse_version(value: str) -> int:
@@ -132,6 +144,7 @@ def save_draft(
     request_key: str,
     draft_id: str = "",
     version: str = "",
+    fork_from: str = "",
 ) -> MonthlyDraft:
     """자동 저장은 제출된 검수 토큰을 유지하며 현재 기준과 대조한다."""
     draft, _review = _save_draft(
@@ -142,6 +155,7 @@ def save_draft(
         draft_id=draft_id,
         version=version,
         issue_review_token=False,
+        fork_from=fork_from,
     )
     return draft
 
@@ -154,6 +168,9 @@ def review_and_save_draft(
     request_key: str,
     draft_id: str = "",
     version: str = "",
+    confirmed: set[tuple[str, str]] | None = None,
+    choices: list[str] | None = None,
+    link: ManualLink | None = None,
 ) -> tuple[MonthlyDraft, Review]:
     """명시적인 검수는 쓰기 잠금 안의 분석과 토큰을 함께 저장해 반환한다."""
     return _save_draft(
@@ -164,6 +181,9 @@ def review_and_save_draft(
         draft_id=draft_id,
         version=version,
         issue_review_token=True,
+        confirmed=confirmed,
+        choices=choices,
+        link=link,
     )
 
 
@@ -206,6 +226,90 @@ def recover_draft_roster(
     )
 
 
+def _draft_for_update(
+    db: Session, draft_id: str, owner_id: int, version: str, request_key: str
+) -> MonthlyDraft:
+    draft = get_draft(db, draft_id, owner_id)
+    if draft.status != "active":
+        raise DraftError("이미 확정된 초안입니다. 변경은 정정 경로를 이용해 주세요.", 409)
+    if draft.version != parse_version(version) or draft.request_key != request_key:
+        raise DraftError(
+            "서버 초안이 변경되었습니다. 다른 탭·기기 또는 이전 저장 결과와 대조하거나 이 입력을 새 초안으로 저장하세요.",
+            409,
+        )
+    return draft
+
+
+def keep_reset_carries(
+    previous: dict[str, Any], submitted: list[RawRequestRow], review: Review
+) -> list[str]:
+    reset = [
+        (raw, new)
+        for raw, new in zip(submitted, review.raw_rows, strict=True)
+        if raw.carry and not new.carry
+    ]
+    if not reset:
+        return []
+    prior_rows = {r["row_id"]: r for r in previous["rows"]}
+    return [
+        prior_row_carry(prior_rows.get(row.row_id, stored_row(row)), previous["month"], row.carry)
+        for row, _ in reset
+    ]
+
+
+def _saved_input(
+    db: Session, draft: MonthlyDraft | None, fork_from: str, owner_id: int, payload: dict[str, Any]
+) -> dict[str, Any]:
+    if draft is not None:
+        return dict(json.loads(draft.payload_json))
+    if fork_from:
+        try:
+            original = get_draft(db, fork_from, owner_id)
+        except DraftError as exc:
+            # 만료된 초안의 내용은 조회하지 않는다. 남아 있는 화면의 원문을 새로 검수한다.
+            if exc.status != 410:
+                raise
+        else:
+            return dict(json.loads(original.payload_json))
+    return payload
+
+
+def _restore_identity(rows: list[RawRequestRow], prior: dict[str, Any]) -> list[RawRequestRow]:
+    previous = {r["row_id"]: r for r in prior["rows"]}
+    checked = []
+    for row in rows:
+        old = previous.get(row.row_id)
+        if old is not None:
+            issued = old.get("profile_review", "")
+            # 초안을 연 사이 실제 등록이 끝나 서버가 정식 비교 상태를 발급한 경우는
+            # 그 서명을 검수한다. 이전 발급 상태를 다시 덮어씌워 재입력을 버리지 않는다.
+            stale_issue = (
+                issued.startswith("issued:") and issued != row.profile_review and not decode(row)
+            )
+            if stale_issue:
+                row = replace(row, profile_review=old["profile_review"])
+            # 아직 대상이 정해지지 않은 초안에도 이월 금액이 입력됐을 수 있다.
+            changed = stale_issue or any(
+                old.get(key, "").strip() and old[key].strip() != getattr(row, key).strip()
+                for key in ("name", "personal_no")
+            )
+            if changed and row.carry and carry_input_state(row.carry).status == "complete":
+                row = replace(row, carry="")
+        elif prior.get("source") == "xlsx" and row.source_line:
+            raise DraftError(
+                "Excel 원본의 행 연결이 변경되었습니다. 저장한 초안을 다시 여세요.", 409
+            )
+        checked.append(row)
+    return checked
+
+
+def _verify_choices(review: Review, choices: list[str]) -> None:
+    for action in choices:
+        row, field, side = action.split(":")
+        if review.profile_differences.get(row, {}).get(field, {}).get("choice") != side:
+            raise DraftError("선택한 인원의 연결이 변경되었습니다. 다시 검수하고 선택하세요.", 409)
+
+
 def _save_draft(
     db: Session,
     *,
@@ -215,14 +319,36 @@ def _save_draft(
     draft_id: str,
     version: str,
     issue_review_token: bool,
+    confirmed: set[tuple[str, str]] | None = None,
+    choices: list[str] | None = None,
+    fork_from: str = "",
+    link: ManualLink | None = None,
 ) -> tuple[MonthlyDraft, Review]:
     validate_request_key(request_key)
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    if len(encoded.encode()) > MAX_DRAFT_BYTES:
-        raise DraftError("초안 저장 한도를 넘었습니다.", 413)
     try:
         start_write(db)
-        rows = [RawRequestRow(**row) for row in payload["rows"]]
+        draft = (
+            _draft_for_update(db, draft_id, owner_id, version, request_key) if draft_id else None
+        )
+        prior_payload = _saved_input(db, draft, fork_from, owner_id, payload)
+        submitted = [RawRequestRow(**row) for row in payload["rows"]]
+        rows = _restore_identity(submitted, prior_payload) if draft or fork_from else submitted
+        if prior_payload["source"] == "xlsx":
+            payload = {
+                **payload,
+                "source": "xlsx",
+                "cell_checks": protect_sheet(rows, prior_payload, confirmed),
+            }
+        if link or choices is not None or payload.get("pending_choices"):
+            try:
+                if link:
+                    rows = link.apply(db, rows)
+                if choices is not None:
+                    rows = select_profiles(db, rows, choices)
+                if payload.get("pending_choices"):
+                    select_profiles(db, rows, payload["pending_choices"])
+            except ValueError as exc:
+                raise DraftError(str(exc), 409) from exc
         review = review_rows(
             db,
             payload["month"],
@@ -230,7 +356,12 @@ def _save_draft(
             payload["expected_count"],
             payload["expected_amount"],
             import_notice=payload.get("import_notice", ""),
+            preview=False,
         )
+        if choices:
+            _verify_choices(review, choices)
+        if payload.get("pending_choices"):
+            review.token = ""
         absent = reconcile(
             payload["month"],
             review.analysis.changes or None,
@@ -244,32 +375,20 @@ def _save_draft(
             "review_token": review.token if issue_review_token else payload["review_token"],
             "deactivated": absent.values,
             "absent_bindings": absent.bindings,
-            "preserved_absent_carries": absent.preserved,
+            "preserved_absent_carries": [
+                entry["token"]
+                for entry in preserved_entries(
+                    prior_payload.get("preserved_absent_carries", [])
+                    + absent.preserved
+                    + keep_reset_carries(prior_payload, submitted, review)
+                )
+            ],
         }
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         if len(encoded.encode()) > MAX_DRAFT_BYTES:
             raise DraftError("초안 저장 한도를 넘었습니다.", 413)
         _prune_expired(db)
-        if draft_id:
-            draft = get_draft(db, draft_id, owner_id)
-            if draft.status != "active":
-                raise DraftError("이미 확정된 초안입니다. 변경은 정정 경로를 이용해 주세요.", 409)
-            if draft.version != parse_version(version) or draft.request_key != request_key:
-                raise DraftError(
-                    "서버 초안이 변경되었습니다. 다른 탭·기기 또는 이전 저장 결과와 대조하거나 이 입력을 새 초안으로 저장하세요.",
-                    409,
-                )
-            prior_payload = json.loads(draft.payload_json)
-            payload["preserved_absent_carries"] = [
-                entry["token"]
-                for entry in preserved_entries(
-                    prior_payload.get("preserved_absent_carries", [])
-                    + payload["preserved_absent_carries"]
-                )
-            ]
-            encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if len(encoded.encode()) > MAX_DRAFT_BYTES:
-                raise DraftError("초안 저장 한도를 넘었습니다.", 413)
+        if draft is not None:
             draft.version += 1
         else:
             existing = db.scalar(
@@ -318,7 +437,7 @@ def _save_draft(
         )
         draft.review_state = (
             "incomplete"
-            if review.errors or review.pending_profiles or errors
+            if review.errors or review.pending_profiles or errors or payload.get("pending_choices")
             else (
                 "reviewed"
                 if matches_token(payload["review_token"], review.digest)
@@ -349,6 +468,11 @@ def verify_draft_for_confirm(
         raise DraftError(
             "초안이 다른 곳에서 변경되었거나 이미 확정되었습니다. 다시 검토해 주세요.", 409
         )
+    saved = json.loads(draft.payload_json)
+    if saved.get("pending_choices"):
+        raise DraftError("모아 둔 인원 정보 선택을 검수하세요.", 409)
+    if saved.get("cell_checks"):
+        raise DraftError("Excel 원본 셀을 확인하고 재검수하세요.", 409)
     return draft
 
 

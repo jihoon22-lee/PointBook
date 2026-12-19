@@ -1,11 +1,11 @@
 from collections.abc import Collection
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import BalanceRecord, MonthlySnapshot, Person, utcnow
 from app.services.dates import validate_month
-from app.services.history import freeze_new_records, preserve_revision
+from app.services.history import freeze_new_records, preserve_monthly_revisions
 from app.services.observations import latest_observations
 from app.services.validation import MAX_TOTAL, parse_balance, parse_money
 
@@ -58,11 +58,13 @@ def build_balance_records(
     month: str,
     carry_map: dict[int, int],
     amount_map: dict[int, int],
+    *,
+    locked_previous: dict[int, int] | None = None,
 ) -> list[BalanceRecord]:
     """이월 잔액/당월 금액 입력값으로 인원별 BalanceRecord를 계산한다. (저장은 하지 않음)"""
     records: list[BalanceRecord] = []
     person_ids = sorted(set(carry_map) | set(amount_map))
-    totals = previous_totals(db, month, person_ids)
+    totals = previous_totals(db, month, person_ids) if locked_previous is None else locked_previous
     for person_id in person_ids:
         carry = carry_map.get(person_id, 0)
         amount = amount_map.get(person_id, 0)
@@ -101,13 +103,17 @@ def create_monthly_snapshot(
     db.add(snapshot)
     db.flush()
     freeze_new_records(db, records, source=source)
+    # 위 월 삽입으로 SQLite의 쓰기 잠금을 확보했다. 원본 ORM 객체를 세션에 그대로
+    # 연결하면서 행별 INSERT ... RETURNING을 피하도록 내부 행 ID만 미리 배정한다.
+    if len(records) > 1 and all(record.id is None for record in records):
+        last_id = db.scalar(select(func.max(BalanceRecord.id))) or 0
+        for offset, record in enumerate(records, 1):
+            record.id = last_id + offset
     for record in records:
         record.snapshot_id = snapshot.id
         record.snapshot = snapshot
         db.add(record)
-    db.flush()
-    for record in records:
-        preserve_revision(db, record, operation_id, source=source)
+    preserve_monthly_revisions(db, records, operation_id, source=source)
     if commit:
         db.commit()
     return snapshot

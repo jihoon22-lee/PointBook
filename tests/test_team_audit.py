@@ -19,7 +19,11 @@ def test_team_delete_records_audit_and_bumps_versions(auth_client, db):
     shared = make_person(db, "", "합성공용", team=team, point_no="30000302", account_type="shared")
     versions = (person.version, shared.version)
     ledger_before = _ledger_version(db)
-    response = auth_client.post(f"/teams/{team_id}/delete", follow_redirects=False)
+    response = auth_client.post(
+        f"/teams/{team_id}/delete",
+        data={"base_version": ledger_before},
+        follow_redirects=False,
+    )
     assert response.status_code == 303
     db.expire_all()
     assert db.get(Team, team_id) is None
@@ -42,7 +46,9 @@ def test_team_delete_records_audit_and_bumps_versions(auth_client, db):
 
 
 def test_missing_team_delete_writes_nothing(auth_client, db):
-    response = auth_client.post("/teams/9999/delete", follow_redirects=False)
+    response = auth_client.post(
+        "/teams/9999/delete", data={"base_version": _ledger_version(db)}, follow_redirects=False
+    )
     assert response.status_code == 303
     assert db.scalar(select(func.count(LedgerOperation.id))) == 0
 
@@ -53,7 +59,9 @@ def test_team_delete_without_backup_changes_nothing(auth_client, db, monkeypatch
     team = make_team(db, "합성보존팀")
     person = make_person(db, "303", "합성보존", team=team)
     monkeypatch.setattr(teams_router, "backup_database", lambda: None)
-    response = auth_client.post(f"/teams/{team.id}/delete")
+    response = auth_client.post(
+        f"/teams/{team.id}/delete", data={"base_version": _ledger_version(db)}
+    )
     assert response.status_code == 409
     assert "백업" in response.text
     db.expire_all()

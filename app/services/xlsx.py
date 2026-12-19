@@ -21,23 +21,17 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from app._version import __version__
 from app.services.dates import KST, validate_month
-from app.services.parsing import ACCOUNT_TYPE_LABELS, MAX_REQUEST_ROWS, RawRequestRow
+from app.services.parsing import (
+    ACCOUNT_TYPE_LABELS,
+    MAX_REQUEST_ROWS,
+    REQUEST_FIELDS,
+    RawRequestRow,
+)
 from app.services.stats import Report
 
 FORM_MARKER = "PointBook 월간 요청서"
 FORM_VERSION = "2"
-HEADERS_V1 = (
-    "순번",
-    "계정 구분",
-    "팀",
-    "이름",
-    "계급",
-    "충전액",
-    "개인번호",
-    "포인트번호",
-    "비고",
-    "이월 잔액",
-)
+HEADERS_V1 = tuple(REQUEST_FIELDS)
 HEADERS = tuple(header for header in HEADERS_V1 if header != "포인트번호")
 FORM_HEADERS = {"1": HEADERS_V1, "2": HEADERS}
 MAX_ZIP_BYTES = 10 * 1024 * 1024
@@ -136,10 +130,13 @@ def request_template(month: str, version: str = FORM_VERSION) -> bytes:
     ]:
         text_cell(sheet, row, 1, key)
         text_cell(sheet, row, 2, value)
+    # 번호는 마지막 허용 행까지 선행 0을 보존한다. 나머지 빈 셀은 기존 20행만 만든다.
+    for column, header in enumerate(headers, 1):
+        count = MAX_REQUEST_ROWS if header in {"개인번호", "포인트번호"} else 20
+        number_format = "0" if column in {1, 6, width} else "@"
+        for row in range(5, 5 + count):
+            sheet.cell(row, column).number_format = number_format
     _header(sheet, 4, headers)
-    for row in range(5, 25):
-        for column in range(1, width + 1):
-            sheet.cell(row, column).number_format = "@" if column not in {1, 6, width} else "0"
     choices = DataValidation(type="list", formula1='"person,shared"', allow_blank=False)
     choices.errorTitle, choices.error = "계정 구분", "person 또는 shared를 선택하세요."
     choices.showErrorMessage = True
@@ -327,20 +324,32 @@ def _raw(value: Any) -> str:
     return str(value)
 
 
-def _parse_request_row(
-    cells: tuple[Any, ...], number: int, version: str, width: int
-) -> RawRequestRow:
-    values = [_raw(cell.value) for cell in cells]
-    issues = [
-        f"요청서!{cell.coordinate}: 수식 셀을 실제 값으로 바꾸어 입력하세요."
-        for cell in cells
-        if cell.data_type == "f"
-    ]
-    for index in (6, 7) if version == "1" else (6,):
-        if cells[index].value is not None and cells[index].data_type != "s":
-            issues.append(
-                f"요청서!{cells[index].coordinate}: 번호가 문자열이 아닙니다. 선행 0을 추정하지 않았으므로 원본 번호를 확인하세요."
+def _parse_request_row(cells: tuple[Any, ...], number: int, version: str) -> RawRequestRow:
+    headers = FORM_HEADERS[version]
+    # 실제 행에 저장되지 않은 마지막 빈 셀도 표준 양식의 자리와 원문을 유지한다.
+    values = [""] * len(headers)
+    formula_issues = []
+    number_issues = []
+    source_cells = []
+    for index, cell in enumerate(cells):
+        values[index] = _raw(cell.value)
+        header = headers[index]
+        is_formula = cell.data_type == "f"
+        nontext_number = (
+            header in {"개인번호", "포인트번호"}
+            and cell.value is not None
+            and cell.data_type != "s"
+        )
+        if is_formula:
+            formula_issues.append(
+                f"요청서!{cell.coordinate}: 수식 셀을 실제 값으로 바꾸어 입력하세요."
             )
+        if nontext_number:
+            number_issues.append(
+                f"요청서!{cell.coordinate}: 번호가 문자열이 아닙니다. 선행 0을 추정하지 않았으므로 원본 번호를 확인하세요."
+            )
+        if is_formula or nontext_number:
+            source_cells.append(REQUEST_FIELDS[header])
     account_type = ACCOUNT_TYPE_LABELS.get(values[1].strip(), values[1])
     return RawRequestRow(
         account_type=account_type,
@@ -350,13 +359,14 @@ def _parse_request_row(
         amount=values[5],
         personal_no=values[6],
         point_no=values[7] if version == "1" else "",
-        note=values[width - 2],
-        carry=values[width - 1],
+        note=values[-2],
+        carry=values[-1],
         source_line=f"요청서!{number}행 · "
         + " · ".join(
             f"{get_column_letter(index)}{number}={value}" for index, value in enumerate(values, 1)
         ),
-        source_issue=" ".join(issues),
+        source_issue=" ".join(formula_issues + number_issues),
+        source_cells=tuple(source_cells),
     )
 
 
@@ -375,9 +385,9 @@ def read_request(data: bytes, filename: str) -> XlsxRequest:
                 "표준 요청서 시트 이름을 확인하세요. 보고서는 입력 양식으로 사용할 수 없습니다."
             )
         sheet = workbook["요청서"]
-        # dimension은 오래되거나 생략될 수 있다. 사전 검사한 실제 XML 범위를 읽는다.
+        # 오래된 dimension을 버리고 행마다 실제 열 수를 검사한다. 번호 서식만 있는
+        # 빈 행까지 전체 시트를 두 번 읽거나, 폭을 미리 잘라 추가 열을 숨기지 않는다.
         sheet.reset_dimensions()
-        sheet.calculate_dimension(force=True)
         version = str(sheet["B1"].value)
         if sheet["A1"].value != FORM_MARKER or version not in FORM_HEADERS:
             raise ValueError(
@@ -386,16 +396,16 @@ def read_request(data: bytes, filename: str) -> XlsxRequest:
         month = validate_month(str(sheet["B2"].value or ""))
         headers = FORM_HEADERS[version]
         width = len(headers)
-        if tuple(sheet.cell(4, column).value for column in range(1, width + 1)) != headers:
-            raise ValueError("요청서!4행의 열 제목이 표준 양식과 다릅니다.")
-        if sheet.max_row > MAX_REQUEST_ROWS + 4 or sheet.max_column > width:
-            raise ValueError("요청서의 행·열 한도를 넘었습니다.")
         result = []
-        for number, cells in enumerate(sheet.iter_rows(min_row=5, max_col=width), 5):
+        for number, cells in enumerate(sheet.iter_rows(min_row=1, min_col=1), 1):
             _check_time(started)
-            if all(cell.value is None or cell.value == "" for cell in cells):
+            if number > MAX_REQUEST_ROWS + 4 or len(cells) > width:
+                raise ValueError("요청서의 행·열 한도를 넘었습니다.")
+            if number == 4 and tuple(cell.value for cell in cells) != headers:
+                raise ValueError("요청서!4행의 열 제목이 표준 양식과 다릅니다.")
+            if number <= 4 or all(cell.value is None or cell.value == "" for cell in cells):
                 continue
-            result.append(_parse_request_row(cells, number, version, width))
+            result.append(_parse_request_row(cells, number, version))
         if not result:
             raise ValueError("요청서에 입력한 인원이 없습니다.")
         return XlsxRequest(month, result)

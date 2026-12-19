@@ -4,7 +4,7 @@ import csv
 import io
 import uuid
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 from app.services.identifiers import normalize_point_no
 from app.services.sync import RequestRow
@@ -39,6 +39,8 @@ class RawRequestRow:
     profile_review: str = ""
     # 업로드 보완에만 쓰고 폼·초안·검수 서명에는 저장하지 않는다. 옛 행은 추정하지 않는다.
     account_type_input: str = ""
+    # Excel에서 직접 확인이 필요한 셀의 필드명. 업로드 직후에만 사용한다.
+    source_cells: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Excel LF와 브라우저 폼 CRLF를 같은 문자열로 검수한다. 빈 줄도 보존한다.
@@ -75,9 +77,10 @@ class RawRequestRow:
 
 
 def stored_row(row: RawRequestRow) -> dict[str, str]:
-    """초안·검수 비교의 기존 행 계약. 일회성 입력 구분은 제외한다."""
-    values = asdict(row)
+    """초안·검수 비교의 기존 문자열 행 계약. 일회성 입력 정보는 제외한다."""
+    values = dict(vars(row))
     values.pop("account_type_input")
+    values.pop("source_cells")
     return values
 
 
@@ -141,36 +144,41 @@ def _records(text: str) -> Iterator[tuple[str, list[str], str]]:
         yield raw.rstrip("\r\n").replace("\r\n", "\n").replace("\r", "\n"), cols, issue
 
 
-_REQUEST_HEADER_NAMES = frozenset(
-    {
-        "순번",
-        "계정 구분",
-        "팀",
-        "이름",
-        "계급",
-        "금액",
-        "충전액",
-        "개인번호",
-        "포인트번호",
-        "비고",
-        "이월 잔액",
-    }
-)
+# 표준 v1 열 순서. v2는 포인트번호만 제외하고 붙여넣기는 순서를 바꿀 수 있다.
+REQUEST_FIELDS = {
+    "순번": "sequence",
+    "계정 구분": "account_type",
+    "팀": "team",
+    "이름": "name",
+    "계급": "grade",
+    "충전액": "amount",
+    "개인번호": "personal_no",
+    "포인트번호": "point_no",
+    "비고": "note",
+    "이월 잔액": "carry",
+}
+_HEADER_ALIASES = {
+    "금액": "충전액",
+    "충전금액": "충전액",
+    "계정구분": "계정 구분",
+    "개인 번호": "개인번호",
+    "포인트 번호": "포인트번호",
+    "이월잔액": "이월 잔액",
+}
 
 
-def _match_request_headers(headers: list[str]) -> list[str] | None:
-    has_required = (
-        "이름" in headers and "개인번호" in headers and ("충전액" in headers or "금액" in headers)
-    )
-    if not has_required:
+def _match_request_headers(cols: list[str]) -> list[str] | None:
+    """제목이 있으면 열 이름만 사용한다. 모호한 제목에서 위치 해석으로 전환하지 않는다."""
+    headers = [_HEADER_ALIASES.get(h, h) for h in map(str.strip, cols)]
+    labels = set(headers)
+    required = {"이름", "개인번호", "충전액"}
+    if len(labels & (required | {"포인트번호"})) < 2 and len(labels & REQUEST_FIELDS.keys()) < 3:
         return None
-    if all(h in _REQUEST_HEADER_NAMES for h in headers):
-        if len(set(headers)) != len(headers) or ("금액" in headers and "충전액" in headers):
-            raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
-        return headers
-    if "포인트번호" not in headers:
+    if not required <= labels:
+        raise ValueError("붙여넣기 열 제목에 이름·개인번호·충전액을 포함해 주세요.")
+    if len(labels) != len(headers) or not labels <= REQUEST_FIELDS.keys():
         raise ValueError("붙여넣기 열 제목이 중복되었거나 지원하지 않는 열이 있습니다.")
-    return None
+    return headers
 
 
 def _row_from_headers(request_headers: list[str], cols: list[str], line: str) -> RawRequestRow:
@@ -185,7 +193,7 @@ def _row_from_headers(request_headers: list[str], cols: list[str], line: str) ->
         team=values.get("팀", ""),
         name=values["이름"],
         grade=values.get("계급", ""),
-        amount=values.get("충전액", values.get("금액", "")),
+        amount=values["충전액"],
         personal_no=values["개인번호"],
         note=values.get("비고", ""),
         carry=values.get("이월 잔액", ""),
@@ -195,15 +203,10 @@ def _row_from_headers(request_headers: list[str], cols: list[str], line: str) ->
     )
 
 
-def _detect_sequence(cols: list[str], has_sequence: bool | None) -> tuple[bool, bool]:
-    sequence = has_sequence is True
+def _detect_sequence(cols: list[str]) -> tuple[bool, bool]:
+    sequence = False
     ambiguous = False
-    if (
-        has_sequence is None
-        and len(cols) >= 7
-        and cols[0].strip().isascii()
-        and cols[0].strip().isdigit()
-    ):
+    if len(cols) >= 7 and cols[0].strip().isascii() and cols[0].strip().isdigit():
         candidates = []
         for candidate in (cols[5], cols[6]):
             try:
@@ -218,9 +221,9 @@ def _detect_sequence(cols: list[str], has_sequence: bool | None) -> tuple[bool, 
     return sequence, ambiguous
 
 
-def _row_from_positional(cols: list[str], line: str, has_sequence: bool | None) -> RawRequestRow:
+def _row_from_positional(cols: list[str], line: str) -> RawRequestRow:
     # 순번은 내용 열과 구분한다. 빈 마지막 비고를 제거해 다른 열로 밀지 않는다.
-    sequence, ambiguous = _detect_sequence(cols, has_sequence)
+    sequence, ambiguous = _detect_sequence(cols)
     if sequence:
         cols = cols[1:]
     if len(cols) > 8 or ambiguous:
@@ -247,24 +250,19 @@ def _row_from_positional(cols: list[str], line: str, has_sequence: bool | None) 
 
 def parse_pasted_raw(text: str) -> list[RawRequestRow]:
     rows: list[RawRequestRow] = []
-    has_sequence: bool | None = None
     request_headers: list[str] | None = None
     for line, cols, issue in _records(text):
         if issue:
             rows.append(RawRequestRow(source_line=line, source_issue=issue))
         else:
-            headers = [c.strip() for c in cols]
-            matched = _match_request_headers(headers)
+            matched = _match_request_headers(cols)
             if matched is not None:
                 request_headers = matched
                 continue
             if request_headers is not None:
                 rows.append(_row_from_headers(request_headers, cols, line))
-            elif "포인트번호" in headers and "이름" in headers:
-                has_sequence = headers[0] == "순번"
-                continue
             else:
-                rows.append(_row_from_positional(cols, line, has_sequence))
+                rows.append(_row_from_positional(cols, line))
         if len(rows) > MAX_REQUEST_ROWS:
             raise ValueError(f"요청서는 최대 {MAX_REQUEST_ROWS}행까지 처리할 수 있습니다.")
     return rows

@@ -1,11 +1,12 @@
 import json
 import uuid
+from typing import Any
 
 import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from starlette.datastructures import FormData
 
 from app.auth import csrf_token, require_login
@@ -18,12 +19,15 @@ from app.services.drafts import (
     delete_draft,
     draft_state,
     get_draft,
+    keep_reset_carries,
     payload_from_form,
     save_draft,
 )
 from app.services.ledger import ledger_version
 from app.services.parsing import MAX_REVIEW_FORM_FIELDS, RawRequestRow
+from app.services.request_profiles import visible_choices
 from app.services.review import review_rows
+from app.services.review_cells import protect_sheet
 from app.template_utils import render
 
 router = APIRouter(prefix="/drafts", dependencies=[Depends(require_login)], tags=["drafts"])
@@ -33,6 +37,16 @@ def _active_drafts(db: Session, owner_id: int) -> list[MonthlyDraft]:
     return list(
         db.scalars(
             select(MonthlyDraft)
+            .options(
+                load_only(
+                    MonthlyDraft.id,
+                    MonthlyDraft.month,
+                    MonthlyDraft.updated_at,
+                    MonthlyDraft.version,
+                    MonthlyDraft.review_state,
+                    MonthlyDraft.base_version,
+                )
+            )
             .where(
                 MonthlyDraft.owner_id == owner_id,
                 MonthlyDraft.status == "active",
@@ -80,8 +94,13 @@ def _draft_save_sync(request: Request, db: Session, form: FormData) -> Response:
             request_key=uuid.uuid4().hex if fork else str(form.get("request_key", "")),
             draft_id="" if fork else str(form.get("draft_id", "")),
             version="" if fork else str(form.get("draft_version", "")),
+            fork_from=str(form.get("draft_id", "")) if fork else "",
         )
-        return JSONResponse(draft_state(draft), headers={"Cache-Control": "no-store"})
+        state = draft_state(draft)
+        updates = _row_updates(payload, json.loads(draft.payload_json))
+        if updates:
+            state["row_updates"] = updates
+        return JSONResponse(state, headers={"Cache-Control": "no-store"})
     except DraftError as exc:
         return JSONResponse({"error": str(exc)}, status_code=exc.status)
     except ValueError as exc:
@@ -95,6 +114,31 @@ def _draft_save_sync(request: Request, db: Session, form: FormData) -> Response:
         )
 
 
+def _row_updates(submitted: dict[str, Any], saved: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """브라우저가 전송한 행 중 서버가 연결·이월을 재계산한 행만 돌려준다."""
+    result = {}
+    for before, after in zip(submitted["rows"], saved["rows"], strict=True):
+        keys = (
+            "point_no",
+            "personal_no",
+            "name",
+            "team",
+            "grade",
+            "account_type",
+            "carry",
+            "link_state",
+            "profile_review",
+        )
+        changed = {k: after[k] for k in keys if before.get(k, "") != after[k]}
+        if changed:
+            if before.get("carry") and not after["carry"]:
+                changed["reason"] = (
+                    "인원 연결이 바뀌었습니다. 재검수 후 이월 잔액을 다시 입력하세요."
+                )
+            result[after["row_id"]] = changed
+    return result
+
+
 @router.get("/{draft_id}")
 def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
     from app.routers.monthly import review_response
@@ -105,6 +149,7 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             return RedirectResponse(draft.result_url, status_code=303)
         payload = json.loads(draft.payload_json)
         rows = [RawRequestRow(**row) for row in payload["rows"]]
+        protect_sheet(rows, payload)
         review = review_rows(
             db,
             payload["month"],
@@ -114,6 +159,13 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             import_notice=payload.get("import_notice", ""),
         )
         info = draft_state(draft)
+        if actions := payload.get("pending_choices"):
+            review.token = ""
+            info["pending_choices"] = visible_choices(actions, rows, review.raw_rows)
+            if len(actions) != len(info["pending_choices"]):
+                info["choice_warning"] = (
+                    "기준 정보가 달라진 행의 선택을 해제했습니다. 비교한 뒤 다시 선택하세요."
+                )
         if request.query_params.get("roster") == "checked":
             info["roster_auto"] = sum(state == "auto" for state in review.row_states.values())
             info["roster_pending"] = sum(
@@ -131,7 +183,8 @@ def draft_open(draft_id: str, request: Request, db: Session = Depends(get_db)) -
             input_source=payload["source"],
             deactivated=payload["deactivated"],
             absent_bindings=payload.get("absent_bindings", {}),
-            preserved_absent_carries=payload.get("preserved_absent_carries", []),
+            preserved_absent_carries=payload.get("preserved_absent_carries", [])
+            + keep_reset_carries(payload, rows, review),
             expected_count=payload["expected_count"],
             expected_amount=payload["expected_amount"],
             notice="저장된 입력을 복구했습니다. 현재 기준의 변경 예상을 확인한 뒤 확정하세요.",

@@ -68,15 +68,24 @@ def parse_rows(text: str, *, roster: bool = False) -> list[RawRequestRow]:
         row = RawRequestRow(
             **values,
             source_line=source,
+            source_cells=(),
             account_type_input="omitted" if omitted_type else "explicit",
         )
         if not roster:
             try:
                 row.validated()
             except ValueError as exc:
-                # 포인트번호 없는 요청서는 기존 인원 연결 단계에서 보완한다.
-                # 금액/셀 길이/자료형 오류는 여전히 원문 오류로 보존한다.
-                if not (getattr(exc, "field", "") == "point_no" and not row.point_no.strip()):
+                # 누락된 포인트번호는 연결 단계에서, 유형 생략 시 빈 개인번호는
+                # 기존 공용계정 여부를 확인한 뒤 검수 단계에서 필수 여부를 판단한다.
+                field = getattr(exc, "field", "")
+                pending_number = field == "point_no" and not row.point_no.strip()
+                pending_type = (
+                    field == "personal_no"
+                    and omitted_type
+                    and not row.personal_no.strip()
+                    and len(row.personal_no) <= 50
+                )
+                if not (pending_number or pending_type):
                     issues.append(str(exc))
         row.source_issue = f"AI {index}행: " + " ".join(issues) if issues else ""
         rows.append(row)
