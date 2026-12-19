@@ -47,7 +47,7 @@
       <tbody>
       {% for s in summary %}
         <tr>
-          <td class="month-label"><a href="/dashboard?month={{ s.month }}">{{ s.month }}</a><br><span class="muted">{{ {"closed":"월간 확정","partial":"일부 인원 정정"}.get(month_statuses.get(s.month),"별도 잔액 관측") }}</span></td>
+          <td class="month-label"><a href="/dashboard?month={{ s.month }}&amp;account_type=all">{{ s.month }}</a><br><span class="muted">{{ {"closed":"월간 확정","partial":"일부 인원 정정"}.get(month_statuses.get(s.month),"별도 잔액 관측") }}</span></td>
           <td>{{ s.workforce_count }}명</td>
           <td>{{ (s.total_amount|number_format) ~ "원" if s.processed_count else "월간 기록 없음" }}</td>
           <td>{{ (s.total_usage|number_format) ~ "원" if s.processed_count else "월간 기록 없음" }}</td>

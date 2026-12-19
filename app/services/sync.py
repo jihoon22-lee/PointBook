@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import Person, Team
@@ -141,24 +141,58 @@ def analyze(db: Session, rows: list[RequestRow]) -> SyncAnalysis:
     return SyncAnalysis(changes=changes)
 
 
+def _request_teams(db: Session, analysis: SyncAnalysis) -> dict[str, Team]:
+    """신규 팀은 첫 등장 순서로 색상을 배정하고 이름으로 다시 연결한다."""
+    teams = {t.name: t for t in db.scalars(select(Team)).all()}
+    used_colors = {team.color for team in teams.values()}
+    additions: dict[str, str] = {}
+    for change in analysis.changes:
+        name = change.team_name
+        if (
+            not name
+            or change.clear_team
+            or change.action in ABSENT_ACTIONS
+            or name in teams
+            or name in additions
+        ):
+            continue
+        color = next((color for color in TEAM_COLORS if color not in used_colors), TEAM_COLORS[0])
+        additions[name] = color
+        used_colors.add(color)
+    if additions:
+        for team in db.scalars(
+            insert(Team).returning(Team),
+            [{"name": name, "color": color} for name, color in additions.items()],
+        ):
+            teams[team.name] = team
+    return teams
+
+
 def apply_analysis(db: Session, analysis: SyncAnalysis) -> None:
     """검증된 계획을 현재 쓰기 트랜잭션에 반영한다. 커밋은 호출자가 담당한다."""
     people = {p.id: p for p in db.scalars(select(Person)).all()}
-    teams = {t.name: t for t in db.scalars(select(Team)).all()}
-    used_colors = {team.color for team in teams.values()}
+    teams = _request_teams(db, analysis)
+    additions = []
+    changed_teams = set()
     for change in analysis.changes:
         person = people.get(change.person_id) if change.person_id is not None else None
         if change.action == ACTION_NEW:
-            person = Person(
-                point_no=change.point_no,
-                personal_no=change.personal_no or None,
-                name=change.name,
-                grade=change.grade,
-                status="active",
-                account_type=change.account_type,
-                current_amount=change.amount,
+            team = teams.get(change.team_name) if not change.clear_team else None
+            if team:
+                changed_teams.add(team)
+            additions.append(
+                {
+                    "point_no": change.point_no,
+                    "personal_no": change.personal_no or None,
+                    "name": change.name,
+                    "grade": change.grade,
+                    "status": "active",
+                    "account_type": change.account_type,
+                    "current_amount": change.amount,
+                    "team_id": team.id if team else None,
+                }
             )
-            db.add(person)
+            continue
         if person is None:
             raise ValueError("기준 인원이 변경되었습니다. 다시 검수해 주세요.")
         if change.action in ABSENT_ACTIONS:
@@ -171,13 +205,9 @@ def apply_analysis(db: Session, analysis: SyncAnalysis) -> None:
         if change.clear_team:
             person.team = None
         elif change.team_name:
-            team = teams.get(change.team_name)
-            if team is None:
-                color = next(
-                    (color for color in TEAM_COLORS if color not in used_colors), TEAM_COLORS[0]
-                )
-                team = Team(name=change.team_name, color=color)
-                used_colors.add(color)
-                db.add(team)
-                teams[change.team_name] = team
-            person.team = team
+            person.team = teams[change.team_name]
+    if additions:
+        # 내부 ID는 DB가 발급한다. 확정 호출자는 이후 포인트번호로 전원을 한 번에 조회한다.
+        db.execute(insert(Person).execution_options(render_nulls=True), additions)
+        for changed in changed_teams:
+            db.expire(changed, ["persons"])

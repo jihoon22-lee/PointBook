@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import BalanceRecord, BalanceRevision, Person, utcnow
@@ -80,18 +80,35 @@ def record_data(record: BalanceRecord, month: str | None = None) -> dict[str, An
     }
 
 
+def _revision_values(
+    record: BalanceRecord, operation_id: int | None, source: str
+) -> dict[str, Any]:
+    return {
+        "record_id": record.id,
+        "version": record.version,
+        "operation_id": operation_id,
+        "data_json": json.dumps(record_data(record), ensure_ascii=False, sort_keys=True),
+        "source": source,
+    }
+
+
 def preserve_revision(
     db: Session, record: BalanceRecord, operation_id: int | None, *, source: str
 ) -> None:
     db.flush()
-    db.add(
-        BalanceRevision(
-            record_id=record.id,
-            version=record.version,
-            operation_id=operation_id,
-            data_json=json.dumps(record_data(record), ensure_ascii=False, sort_keys=True),
-            source=source,
-        )
+    db.add(BalanceRevision(**_revision_values(record, operation_id, source)))
+
+
+def preserve_monthly_revisions(
+    db: Session, records: list[BalanceRecord], operation_id: int | None, *, source: str
+) -> None:
+    """원본의 ID와 기본값이 정해진 뒤 같은 트랜잭션에서 첫 정정판들을 일괄 보존한다."""
+    if not records:
+        return
+    db.flush()
+    db.execute(
+        insert(BalanceRevision),
+        [_revision_values(record, operation_id, source) for record in records],
     )
 
 

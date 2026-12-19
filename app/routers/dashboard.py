@@ -18,12 +18,21 @@ from app.template_utils import render
 router = APIRouter(prefix="/dashboard", dependencies=[Depends(require_login)], tags=["dashboard"])
 
 
-def _team_options(db: Session, selected: str | None) -> list[str]:
+def _team_options(names: list[str], selected: str | None) -> list[str]:
     """팀 마스터 이름. 이미 지운 팀 이름으로 연 주소도 선택 상태를 잃지 않게 포함한다."""
-    names = list(db.scalars(select(Team.name).order_by(Team.name)))
     if selected and selected not in names:
-        names.append(selected)
+        return [*names, selected]
     return names
+
+
+def _operation(value: str, latest: int) -> int | None:
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]{1,19}", value) or int(value) > 2**63 - 1:
+        raise ValueError("정정판 작업 번호는 0 이상의 정수여야 합니다.")
+    if int(value) > latest:
+        raise ValueError("아직 반영되지 않은 작업 번호입니다. 조회 기준을 확인하세요.")
+    return int(value)
 
 
 @router.get("")
@@ -39,18 +48,21 @@ def dashboard(
     direction: str = "asc",
     db: Session = Depends(get_db),
 ) -> Response:
-    months = stats.available_months(db)
-    selected = month or (months[0] if months else current_month())
-    requested_operation = None
+    months = [] if operation_id else stats.available_months(db)
+    selected = month or current_month()
+    latest = stats.report_cutoff(db)
+    team_names = list(db.scalars(select(Team.name).order_by(Team.name)))
     try:
-        if operation_id:
-            if not re.fullmatch(r"[0-9]{1,19}", operation_id) or int(operation_id) > 2**63 - 1:
-                raise ValueError("정정판 작업 번호는 0 이상의 정수여야 합니다.")
-            requested_operation = int(operation_id)
-        cutoff = stats.report_cutoff(db) if requested_operation is None else requested_operation
+        requested_operation = _operation(operation_id, latest)
+        cutoff = latest if requested_operation is None else requested_operation
         # 보고서와 추이는 같은 정정판의 관측·인원 마스터를 한 번만 읽는다.
         people = {p.id: p for p in db.scalars(select(Person).options(joinedload(Person.team)))}
         events = observation_events(db, operation_id=cutoff)
+        if requested_operation is not None:
+            # 정정판 이후에 처음 생긴 월이 과거 보고서의 기본 월로 선택되지 않게 한다.
+            months = sorted({event.month for event in events}, reverse=True)
+        if not month and months:
+            selected = months[0]
         result = stats.report(
             db,
             selected,
@@ -61,6 +73,7 @@ def dashboard(
             cutoff,
             all_events=events,
             people=people,
+            team_names=team_names,
         )
         stats.sort_report(result, sort_by, direction)
         trend_data = stats.trend(
@@ -85,7 +98,7 @@ def dashboard(
                 "scope": scope,
                 "account_type": account_type,
                 "operation_id": operation_id,
-                "team_options": _team_options(db, team_name),
+                "team_options": _team_options(team_names, team_name),
             },
             400,
         )
@@ -113,7 +126,7 @@ def dashboard(
             "scope": scope,
             "account_type": account_type,
             "team_name": team_name or "",
-            "team_options": _team_options(db, team_name),
+            "team_options": _team_options(team_names, team_name),
             "person_id": person_id,
             "operation_id": requested_operation,
             "sort_by": sort_by,
@@ -151,13 +164,20 @@ def export_report(
     try:
         if len(team_name) > 100:
             raise ValueError("팀 이름은 100자 이하여야 합니다.")
-        if operation_id and (
-            not re.fullmatch(r"[0-9]{1,19}", operation_id) or int(operation_id) > 2**63 - 1
-        ):
-            raise ValueError("정정판 작업 번호는 0 이상의 정수여야 합니다.")
-        cutoff = int(operation_id) if operation_id else stats.report_cutoff(db)
+        latest, team_names = stats.report_reference(db)
+        requested = _operation(operation_id, latest)
+        cutoff = latest if requested is None else requested
         result = stats.sort_report(
-            stats.report(db, month, scope, account_type, person_id, team_name or None, cutoff),
+            stats.report(
+                db,
+                month,
+                scope,
+                account_type,
+                person_id,
+                team_name or None,
+                cutoff,
+                team_names=team_names,
+            ),
             sort_by,
             direction,
         )

@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
@@ -53,8 +54,10 @@ def _load_record_evidence(db: Session, ids: list[int], remember: _RememberFn) ->
         .join(MonthlySnapshot, MonthlySnapshot.id == BalanceRecord.snapshot_id)
         .where(BalanceRecord.person_id.in_(ids))
     )
+    # 같은 조회에서 반복되는 원문만 재사용한다. 이관 자료의 지급액별 상태는 따로 해석한다.
+    read_profile = lru_cache(maxsize=4096)(stored_profile)
     for person_id, month, observed_at, record_id, profile_data, amount, provenance in records:
-        profile = stored_profile(profile_data, amount, provenance)
+        profile = read_profile(profile_data, amount, provenance)
         if profile.get("account_type") == "person":
             remember(person_id, month, observed_at, record_id, profile.get("status", ""))
 
@@ -159,10 +162,12 @@ def tenure_labels(
     # 월별로 마지막 명시적 상태를 사용한다. 이관 기록은 해당 월의 지급액 계약을 따른다.
     evidence: _EvidenceMap = {pid: {} for pid in ids}
 
+    earliest = datetime.min.replace(tzinfo=UTC)
+
     def remember(pid: int, month: str, at: datetime | None, order: int, status: str) -> None:
         if month > cutoff or status not in {"active", "inactive"}:
             return
-        value = ((at or datetime.min.replace(tzinfo=UTC)).replace(tzinfo=UTC), order, status)
+        value = (at.replace(tzinfo=UTC) if at else earliest, order, status)
         old = evidence[pid].get(month)
         if old is None or value[:2] >= old[:2]:
             evidence[pid][month] = value

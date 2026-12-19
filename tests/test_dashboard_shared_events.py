@@ -93,11 +93,12 @@ def test_report_and_trend_match_with_shared_events(client, db, ledger):
                         db, **filters, operation_id=cutoff, team_name=team_name, all_events=events
                     )
                     assert [astuple(s) for s in actual] == [astuple(s) for s in expected]
+                    assert [item.month for item in actual] == sorted(months)
                     for month in months:
                         args = (db, month, scope, account_type, None, team_name, cutoff)
-                        assert _view(stats.report(*args, all_events=events)) == _view(
-                            stats.report(*args)
-                        )
+                        standalone = stats.report(*args)
+                        assert _view(stats.report(*args, all_events=events)) == _view(standalone)
+                        assert next(s for s in actual if s.month == month) == standalone.summary
                         compared += 1
     assert compared == 3 * 2 * 3 * 2 * 3
 

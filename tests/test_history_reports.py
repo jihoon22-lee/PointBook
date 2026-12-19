@@ -444,21 +444,26 @@ def test_report_scale_keeps_query_count_and_uses_python_integer_totals(client, d
 
     event.listen(engine, "before_cursor_execute", count_queries)
     started = time.monotonic()
+    counts = []
     try:
         assert len(latest_observations(db)) == population
+        counts.append(len(queries))
         assert len(queries) == 1
         queries.clear()
         result = stats.report(db, "2025-12", scope="as_of", account_type="all")
         assert result.summary.total_balance == population * 100
         assert result.summary.count == population
+        counts.append(len(queries))
         assert len(queries) == 5  # 월간 확정 전환 기록을 배치 조회하는 상수 1회 포함
         queries.clear()
         assert len(stats.trend(db, scope="as_of", account_type="all")) == 12
+        counts.append(len(queries))
         assert len(queries) == 4  # 월 수와 무관하게 확정 기록을 한 번에 조회
         elapsed = time.monotonic() - started
         assert elapsed < 5
+        query_counts = "/".join(map(str, counts))
         print(
-            f"synthetic population={population} months=12 query-counts=1/4/3 elapsed={elapsed:.3f}s"
+            f"synthetic population={population} months=12 query-counts={query_counts} elapsed={elapsed:.3f}s"
         )
     finally:
         event.remove(engine, "before_cursor_execute", count_queries)
