@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app import db as db_module
 from app.models import BalanceRecord, LedgerOperation, MonthlyDraft, Person
 from app.services.absent_carries import preserved_entries, reconcile
-from app.services.parsing import RawRequestRow
+from app.services.parsing import RawRequestRow, stored_row
 from app.services.review import review_rows
 from tests.factories import make_person
 from tests.monthly_helpers import review_fields
@@ -279,8 +279,8 @@ def test_large_multipart_draft_accepts_bindings_and_preserved_inputs(auth_client
         ("review_token", review.token),
     ]
     for i, row in enumerate(review.raw_rows):
-        for key in row.__dataclass_fields__:
-            values.append((f"{key}_{i}", getattr(row, key)))
+        for key, value in stored_row(row).items():
+            values.append((f"{key}_{i}", value))
         values.append((f"link_person_{i}", ""))
     for point, binding in absent.bindings.items():
         values.extend([(f"deactivated_carry_{point}", "0"), (f"absent_binding_{point}", binding)])

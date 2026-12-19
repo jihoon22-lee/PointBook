@@ -2,8 +2,8 @@
 
 import json
 import re
-from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 
 from app.services.name_checks import MAX_NAME_CANDIDATES, normalized_grade, similar_final_consonant
 from app.services.parsing import ROW_FIELDS, RawRequestRow
@@ -16,39 +16,58 @@ class PairedRequest:
 
 
 def _source(row: RawRequestRow) -> dict[str, str]:
-    return {
-        key: value
-        for key, value in asdict(row).items()
-        if key in (*ROW_FIELDS, "source_line", "source_issue")
-    }
+    return {key: getattr(row, key) for key in (*ROW_FIELDS, "source_line", "source_issue")}
 
 
 def _key(row: RawRequestRow) -> tuple[str, str, str]:
     return row.team.strip(), normalized_grade(row.grade), row.name.strip()
 
 
+def _without_finals(key: tuple[str, str, str]) -> tuple[str, str, str]:
+    """동일 팀·계급에서 한글 종성을 뺀 이름으로 후보 범위만 좁힌다."""
+    team, grade, name = key
+    stem = "".join(
+        chr(ord(ch) - (ord(ch) - 0xAC00) % 28) if "가" <= ch <= "힣" else ch for ch in name
+    )
+    return team, grade, stem
+
+
+class _RosterIndex:
+    def __init__(self, roster: list[RawRequestRow]) -> None:
+        self.exact: dict[tuple[str, str, str], list[tuple[int, RawRequestRow]]] = defaultdict(list)
+        self.names: dict[str, list[RawRequestRow]] = defaultdict(list)
+        self.stems: dict[tuple[str, str, str], list[RawRequestRow]] = defaultdict(list)
+        for index, row in enumerate(roster):
+            key = _key(row)
+            self.exact[key].append((index, row))
+            self.names[key[2]].append(row)
+            if all(key):
+                self.stems[_without_finals(key)].append(row)
+
+    def near_names(self, key: tuple[str, str, str]) -> list[RawRequestRow]:
+        return [
+            row
+            for row in self.stems.get(_without_finals(key), [])
+            if similar_final_consonant(key[2], row.name)
+        ]
+
+
 def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> PairedRequest:
     """양쪽에서 유일한 팀·계급·이름만 결합하며 중복/불일치는 사람이 확인한다."""
     rows = [replace(row) for row in payments]
     payment_counts = Counter(_key(row) for row in rows)
-    roster_counts = Counter(_key(row) for row in roster)
+    by_roster = _RosterIndex(roster)
     used: set[int] = set()
     for original, row in zip(payments, rows, strict=True):
         key = _key(row)
-        candidates = [(i, other) for i, other in enumerate(roster) if _key(other) == key]
-        related = [(i, other) for i, other in enumerate(roster) if other.name.strip() == key[2]]
-        near_names = [
-            (i, other)
-            for i, other in enumerate(roster)
-            if all(key)
-            and _key(other)[:2] == key[:2]
-            and similar_final_consonant(row.name, other.name)
-        ]
+        candidates = by_roster.exact.get(key, [])
+        related = by_roster.names.get(key[2], [])
+        near_names = by_roster.near_names(key)
         warning = ""
         match = candidates[0] if len(candidates) == 1 else None
         if (
             all(key)
-            and payment_counts[key] == roster_counts[key] == 1
+            and payment_counts[key] == 1
             and match is not None
             and not match[1].source_issue
             and match[1].account_type == row.account_type == "person"
@@ -69,11 +88,11 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
             if near_names:
                 names = ", ".join(
                     f"{other.name} ({other.personal_no or '번호 미확인'})"
-                    for _, other in near_names[:MAX_NAME_CANDIDATES]
+                    for other in near_names[:MAX_NAME_CANDIDATES]
                 )
                 warning += f" 받침이 다른 이름 후보: {names}. 같은 사람인지 원본을 확인하세요. 자동 연결하지 않았습니다."
             roster_warnings = dict.fromkeys(
-                other.source_warning for _, other in [*related, *near_names] if other.source_warning
+                other.source_warning for other in [*related, *near_names] if other.source_warning
             )
             if roster_warnings:
                 warning += "\n명단의 이름 재확인: " + "\n".join(roster_warnings)
@@ -84,9 +103,9 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
         row.source_line = json.dumps(
             {
                 "지급표": _source(original),
-                "개인번호 명단 후보": [_source(other) for _, other in related],
+                "개인번호 명단 후보": [_source(other) for other in related],
                 "받침 차이 이름 후보": [
-                    _source(other) for _, other in near_names[:MAX_NAME_CANDIDATES]
+                    _source(other) for other in near_names[:MAX_NAME_CANDIDATES]
                 ],
             },
             ensure_ascii=False,

@@ -84,6 +84,7 @@ def raw_rows_from_form(form: FormData, *, clear_source_issues: bool = False) -> 
         values["account_type"] = str(form.get(f"account_type_{i}", ""))
         row = RawRequestRow(
             **values,
+            source_cells=(),
             carry=str(form.get(f"carry_{i}", "")),
             link_state=str(form.get(f"link_state_{i}", "")),
             profile_review=str(form.get(f"profile_review_{i}", "")),
