@@ -6,8 +6,8 @@ def test_template_version_matches_app_version():
     assert templates.env.globals["version"] == __version__
 
 
-def test_version_is_1_8_2():
-    assert __version__ == "1.8.2"
+def test_version_is_1_8_3():
+    assert __version__ == "1.8.3"
 
 
 def test_footer_shows_version(auth_client):
