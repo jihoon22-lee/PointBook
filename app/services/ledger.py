@@ -24,7 +24,7 @@ from app.models import (
     Person,
     utcnow,
 )
-from app.services.backup import backup_database
+from app.services.backup import BackupError, backup_database, before_write
 from app.services.balance import compute_total
 from app.services.dates import current_month, validate_month
 from app.services.history import monthly_profile, preserve_revision, profile_for_person, record_data
@@ -478,7 +478,8 @@ def commit_plan(db: Session, plan: LedgerPlan, token: str, actor_id: int) -> Led
         raise LedgerConflict("입력·기준이 변경되었습니다. 전후 차이를 다시 검토하세요.")
     if ledger_version(db) != plan.base_version:
         raise LedgerConflict("다른 작업으로 장부 버전이 변경되었습니다. 다시 검토하세요.")
-    backup_database()
+    if before_write(db, backup_database) is None:
+        raise BackupError("변경 전 검증 백업을 만들 수 없습니다.")
     return (
         apply_correction(db, plan, actor_id)
         if plan.kind == "correction"

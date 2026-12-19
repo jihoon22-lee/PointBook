@@ -12,9 +12,9 @@ from sqlalchemy.orm import Session, joinedload
 from app.auth import require_login
 from app.db import get_db
 from app.models import LedgerState, Person, Team
-from app.services.backup import BackupError, backup_database
+from app.services.backup import BackupError, backup_database, before_write
 from app.services.history import profile_for_person
-from app.services.ledger import add_operation, start_write
+from app.services.ledger import add_operation, ledger_version, start_write
 from app.services.teams import TEAM_COLORS
 from app.services.tenure import tenure_labels
 from app.template_utils import render
@@ -58,10 +58,13 @@ def _summarize_team(team: Team, members: list[Person]) -> TeamSummary:
     return summary
 
 
-def _bump_ledger_version(db: Session) -> None:
-    db.execute(
-        update(LedgerState).where(LedgerState.id == 1).values(version=LedgerState.version + 1)
-    )
+def _bump_ledger_version(db: Session) -> int:
+    return db.execute(
+        update(LedgerState)
+        .where(LedgerState.id == 1)
+        .values(version=LedgerState.version + 1)
+        .returning(LedgerState.version)
+    ).scalar_one()
 
 
 def _team_summaries(db: Session) -> list[TeamSummary]:
@@ -103,8 +106,11 @@ def _team_page_context(
     error: str | None = None,
     selected_color: str = TEAM_COLORS[0],
 ) -> dict[str, object]:
+    # 목록 조회 중 다른 쓰기가 끝나도 기존 팀에 새 버전을 붙이지 않는다.
+    base_version = ledger_version(db)
     summaries = _team_summaries(db)
     return {
+        "base_version": base_version,
         "team_summaries": summaries,
         "totals": {
             field: sum(getattr(summary, field) for summary in summaries)
@@ -120,6 +126,18 @@ def _team_page_context(
         "selected_color": selected_color,
         "error": error,
     }
+
+
+def _start_team_change(db: Session, request: Request, base_version: str) -> Response | None:
+    # SQLite는 삭제한 팀의 ID를 재사용할 수 있어 쓰기 잠금 뒤 목록 기준부터 확인한다.
+    start_write(db)
+    if base_version == str(ledger_version(db)):
+        return None
+    db.rollback()
+    error = "장부가 변경되었거나 기준 정보가 없습니다. 팀 목록을 다시 확인해 주세요."
+    if request.headers.get("accept") == "application/json":
+        return JSONResponse({"error": error}, status_code=409)
+    return render(request, "teams.html", _team_page_context(db, error), 409)
 
 
 def _team_member_order(sort_key: str, direction: str) -> list[Any]:
@@ -244,6 +262,7 @@ def update_team_color(
     team_id: int,
     request: Request,
     color: str = Form(...),
+    base_version: str = Form(""),
     db: Session = Depends(get_db),
 ) -> Response:
     color = color.strip().lower()
@@ -257,13 +276,15 @@ def update_team_color(
             400,
         )
     try:
-        start_write(db)
+        conflict = _start_team_change(db, request, base_version)
+        if conflict is not None:
+            return conflict
         team = db.get(Team, team_id)
         if team is None:
             db.rollback()
             return RedirectResponse("/teams", status_code=303)
         team.color = color
-        _bump_ledger_version(db)
+        version = _bump_ledger_version(db)
         db.commit()
     except OperationalError:
         db.rollback()
@@ -278,20 +299,27 @@ def update_team_color(
             409,
         )
     if request.headers.get("accept") == "application/json":
-        return JSONResponse({"color": team.color})
+        return JSONResponse({"color": color, "base_version": version})
     return RedirectResponse("/teams", status_code=303)
 
 
 @router.post("/{team_id}/delete")
-def delete_team(team_id: int, request: Request, db: Session = Depends(get_db)) -> Response:
+def delete_team(
+    team_id: int,
+    request: Request,
+    base_version: str = Form(""),
+    db: Session = Depends(get_db),
+) -> Response:
     """소속 계정을 팀 없음으로 옮기는 변경을 인원 버전과 변경 이력에 남긴다."""
     try:
-        start_write(db)
+        conflict = _start_team_change(db, request, base_version)
+        if conflict is not None:
+            return conflict
         team = db.get(Team, team_id)
         if team is None:
             db.rollback()
             return RedirectResponse("/teams", status_code=303)
-        if backup_database() is None:
+        if before_write(db, backup_database) is None:
             raise BackupError("변경 전 검증 백업을 만들 수 없습니다.")
         members = list(
             db.scalars(

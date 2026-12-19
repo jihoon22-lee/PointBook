@@ -12,7 +12,15 @@ from starlette.datastructures import FormData
 
 from app.auth import require_login
 from app.db import get_db
-from app.models import AdminUser, BalanceRecord, BalanceRevision, LedgerOperation, Person
+from app.models import (
+    AdminUser,
+    BalanceAdjustment,
+    BalanceRecord,
+    BalanceRevision,
+    LedgerOperation,
+    Person,
+)
+from app.services.backup import BackupError
 from app.services.dates import current_month
 from app.services.identifiers import format_point_no
 from app.services.integrity import (
@@ -201,6 +209,29 @@ def _monthly_summary(
     return summary
 
 
+def _operation_people(
+    db: Session, operation: LedgerOperation, details: dict[str, Any]
+) -> tuple[dict[int, str], BalanceAdjustment | None]:
+    """이름이나 재사용될 수 있는 포인트번호 대신 당시 연결된 인원으로 조회한다."""
+    person_ids: set[int] = set()
+    adjustment = None
+    if operation.kind in {"correction", "repair"}:
+        person_ids = {
+            change["person_id"]
+            for key in ("changes", "current_changes")
+            for change in details.get(key, [])
+            if isinstance(change.get("person_id"), int)
+        }
+    elif operation.kind == "adjustment":
+        matches = db.scalars(
+            select(BalanceAdjustment).where(BalanceAdjustment.operation_id == operation.id).limit(2)
+        ).all()
+        if len(matches) == 1:
+            adjustment = matches[0]
+            person_ids.add(adjustment.person_id)
+    return person_labels(db, person_ids) if person_ids else {}, adjustment
+
+
 def _applied(url: str) -> Response:
     """반영 직후 이동한 결과 화면에서만 반영 완료를 알린다. 저장된 결과 주소는 바꾸지 않는다."""
     return RedirectResponse(f"{url}?done=1", status_code=303)
@@ -215,6 +246,7 @@ def operation_detail(
         return RedirectResponse("/ledger", status_code=303)
     actor = db.get(AdminUser, operation.actor_id) if operation.actor_id else None
     details = json.loads(operation.detail_json)
+    labels, adjustment = _operation_people(db, operation, details)
     summary = (
         _monthly_summary(db, operation.id, details.get("changes", []))
         if operation.kind == "monthly"
@@ -230,6 +262,8 @@ def operation_detail(
             "created_at": kst_datetime(operation.created_at),
             "done": done == "1",
             "monthly_summary": summary,
+            "person_labels": labels,
+            "adjustment": adjustment,
         },
     )
 
@@ -319,6 +353,17 @@ def _apply_sync(
         operation = commit_plan(db, plan, values["plan_token"], int(request.session["admin_id"]))
         db.commit()
         return _applied(operation.result_url)
+    except BackupError:
+        db.rollback()
+        return _form(
+            request,
+            db,
+            kind,
+            person_id,
+            values,
+            error="변경 전 검증 백업을 만들 수 없어 반영하지 않았습니다. 백업 상태를 확인하세요.",
+            status=409,
+        )
     except (LedgerConflict, IntegrityError, OperationalError):
         db.rollback()
         return _form(
@@ -384,11 +429,19 @@ def _integrity_page(
     error: str = "",
     status: int = 200,
 ) -> Response:
+    if report is None:
+        try:
+            report = inspect_ledger(db)
+        except LedgerConflict as exc:
+            db.rollback()
+            return render(
+                request, "ledger_integrity.html", {"error": str(exc), "report": None}, 409
+            )
     return render(
         request,
         "ledger_integrity.html",
         {
-            "report": report if report is not None else inspect_ledger(db),
+            "report": report,
             "plan": plan,
             "person_labels": person_labels(
                 db,

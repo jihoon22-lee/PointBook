@@ -1,6 +1,10 @@
 from tests.factories import make_person, make_team
 
 
+def _team_version(auth_client):
+    return auth_client.get("/teams").context["base_version"]
+
+
 def test_teams_page_empty(auth_client):
     resp = auth_client.get("/teams")
     assert resp.status_code == 200
@@ -31,7 +35,11 @@ def test_create_team_empty_name(auth_client, db):
 
 def test_delete_team_empty(auth_client, db):
     team = make_team(db, "행정지원팀")
-    resp = auth_client.post(f"/teams/{team.id}/delete", follow_redirects=False)
+    resp = auth_client.post(
+        f"/teams/{team.id}/delete",
+        data={"base_version": _team_version(auth_client)},
+        follow_redirects=False,
+    )
     assert resp.status_code == 303
     assert "행정지원팀" not in auth_client.get("/teams").text
 
@@ -39,14 +47,22 @@ def test_delete_team_empty(auth_client, db):
 def test_delete_team_releases_persons(auth_client, db):
     team = make_team(db, "구조대")
     person = make_person(db, team=team)
-    resp = auth_client.post(f"/teams/{team.id}/delete", follow_redirects=False)
+    resp = auth_client.post(
+        f"/teams/{team.id}/delete",
+        data={"base_version": _team_version(auth_client)},
+        follow_redirects=False,
+    )
     assert resp.status_code == 303
     db.refresh(person)
     assert person.team_id is None
 
 
 def test_delete_team_missing(auth_client, db):
-    resp = auth_client.post("/teams/9999/delete", follow_redirects=False)
+    resp = auth_client.post(
+        "/teams/9999/delete",
+        data={"base_version": _team_version(auth_client)},
+        follow_redirects=False,
+    )
     assert resp.status_code == 303
 
 
@@ -190,7 +206,7 @@ def test_existing_team_color_can_be_changed_without_releasing_members(auth_clien
 
     resp = auth_client.post(
         f"/teams/{team.id}/color",
-        data={"color": "#2563eb"},
+        data={"color": "#2563eb", "base_version": _team_version(auth_client)},
         follow_redirects=False,
     )
 
@@ -207,7 +223,10 @@ def test_existing_team_color_rejects_invalid_value(auth_client, db):
 
     resp = auth_client.post(
         f"/teams/{team.id}/color",
-        data={"color": "red; background-image: url(evil)"},
+        data={
+            "color": "red; background-image: url(evil)",
+            "base_version": _team_version(auth_client),
+        },
     )
 
     assert resp.status_code == 400
@@ -302,9 +321,17 @@ def test_team_color_json_response_and_failure_preserve_saved_color(auth_client, 
     team = make_team(db, "합성팀")
     url = f"/teams/{team.id}/color"
     headers = {"Accept": "application/json"}
-    saved = auth_client.post(url, data={"color": "#ABCDEF"}, headers=headers)
-    assert saved.status_code == 200 and saved.json() == {"color": "#abcdef"}
-    invalid = auth_client.post(url, data={"color": "invalid"}, headers=headers)
+    version = _team_version(auth_client)
+    saved = auth_client.post(
+        url, data={"color": "#ABCDEF", "base_version": version}, headers=headers
+    )
+    assert saved.status_code == 200 and saved.json() == {
+        "color": "#abcdef",
+        "base_version": version + 1,
+    }
+    invalid = auth_client.post(
+        url, data={"color": "invalid", "base_version": version + 1}, headers=headers
+    )
     assert invalid.status_code == 400 and "error" in invalid.json()
     db.refresh(team)
     assert team.color == "#abcdef"
@@ -459,7 +486,14 @@ def test_shared_team_move_and_delete_keep_account_and_balance(auth_client, db):
     assert old_detail.context["summary"].total_balance == 0
     assert new_detail.context["summary"].shared_count == 1
     assert new_detail.context["summary"].total_balance == 2_500
-    assert auth_client.post(f"/teams/{second.id}/delete", follow_redirects=False).status_code == 303
+    assert (
+        auth_client.post(
+            f"/teams/{second.id}/delete",
+            data={"base_version": _team_version(auth_client)},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
     db.refresh(shared)
     assert shared.team_id is None and shared.status == "active"
     assert (shared.current_carry_balance, shared.current_amount) == (2_000, 500)

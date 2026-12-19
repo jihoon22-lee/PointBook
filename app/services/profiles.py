@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import BalanceAdjustment, BalanceRecord, LedgerOperation, Person, Team, utcnow
-from app.services.backup import backup_database
+from app.services.backup import backup_database, before_write
 from app.services.dates import current_month, validate_month
 from app.services.history import profile_for_person
 from app.services.identifiers import normalize_point_no
@@ -60,7 +60,7 @@ def profile_payload(values: dict[str, str], person_id: int | None) -> dict[str, 
         "personal_no": personal_no or None,
         "name": name,
         "account_type": account_type,
-        "grade": grade if account_type == "person" else "",
+        "grade": grade,
         "team_id": int(raw_team) if raw_team else None,
         "status": status,
     }
@@ -124,6 +124,9 @@ def prepare_profile(
     if payload["team_id"] is not None and team is None:
         raise ValueError("선택한 팀이 존재하지 않습니다. 팀을 다시 선택해 주세요.")
     after = {field: payload[field] for field in PROFILE_FIELDS}
+    # 공용 계정 생성·전환 때만 계급을 비우고 기존 공용 계정은 검토한 값을 그대로 쓴다.
+    if after["account_type"] == "shared" and (not person or person.account_type != "shared"):
+        after["grade"] = ""
     after.update(team_name=team.name if team else "", team_color=team.color if team else "#9aa3ad")
     before = profile_for_person(person) if person else None
     current = (
@@ -193,7 +196,7 @@ def apply_profile(
         raise LedgerConflict("입력이나 기준 상태가 변경되었습니다. 변경 내용을 다시 검토하세요.")
     if identity_changed(plan) and not identity_confirmed:
         raise ValueError("포인트번호·계정 유형 변경의 영향 확인에 체크해 주세요.")
-    if backup_database() is None:
+    if before_write(db, backup_database) is None:
         raise ValueError("변경 전 검증 백업을 만들 수 없습니다. 백업 상태를 확인하세요.")
     after = plan.changes[0]["after"]
     creating = plan.payload["person_id"] is None

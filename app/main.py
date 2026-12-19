@@ -30,6 +30,7 @@ from app.routers import monthly as monthly_router
 from app.routers import people as people_router
 from app.routers import settings as settings_router
 from app.routers import teams as teams_router
+from app.services.backup import shutdown_retention
 from app.services.drafts import clean_expired, cleanup_loop
 from app.services.rate_limit import login_limiter
 from app.services.vision import shutdown_vision
@@ -75,6 +76,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     shutdown_xlsx()
                 finally:
+                    await asyncio.to_thread(shutdown_retention)
                     db_module.engine.dispose()
 
 
