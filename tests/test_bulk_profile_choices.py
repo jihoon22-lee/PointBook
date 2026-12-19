@@ -189,3 +189,20 @@ def test_successful_link_clears_only_that_rows_staged_choices(auth_client, db):
     fields = review_fields(linked)
     assert "pending_choice_row-1:team" not in fields
     assert fields["pending_choice_row-0:team"] == "current"
+
+
+def test_previously_reviewed_token_cannot_bypass_an_unapplied_batch(auth_client, db):
+    form = comparisons(auth_client, db)
+    reviewed = review_fields(
+        auth_client.post("/monthly/choose", data={**form, **staged(), "apply_choices": "yes"})
+    )
+    assert reviewed["review_token"]
+    saved = auth_client.post(
+        "/drafts/save", data={**reviewed, "pending_choice_row-0:team": "incoming"}
+    )
+    assert saved.status_code == 200
+    reviewed["draft_version"] = str(saved.json()["draft_version"])
+    reviewed["ack_warnings"] = "yes"
+    rejected = auth_client.post("/monthly/confirm", data=reviewed)
+    assert rejected.status_code == 409 and "모아 둔" in rejected.text
+    assert db.scalar(select(BalanceRecord)) is None

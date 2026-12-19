@@ -384,3 +384,29 @@ def test_concurrent_writer_returns_conflict_without_an_incorrect_success(auth_cl
         event.remove(engine, "before_cursor_execute", concurrent)
     assert response.status_code == 409 and "다시 검사" in response.text
     assert "검사 통과" not in response.text and reads == 2
+
+
+@pytest.mark.parametrize("accept", ["application/json", "text/html"])
+def test_team_color_write_conflict_rolls_back_without_disclosing_error(
+    auth_client, db, monkeypatch, accept
+):
+    from sqlalchemy.exc import OperationalError
+
+    team = make_team(db, "합성충돌팀")
+    original = team.color
+    version = ledger_version(db)
+
+    def fail_after_change(session):
+        session.flush()
+        raise OperationalError("synthetic private detail", {}, RuntimeError())
+
+    monkeypatch.setattr("app.routers.teams._bump_ledger_version", fail_after_change)
+    response = auth_client.post(
+        f"/teams/{team.id}/color",
+        data={"color": "#bcbeeb", "base_version": str(version)},
+        headers={"Accept": accept},
+    )
+    assert response.status_code == 409 and "충돌" in response.text
+    assert "synthetic private detail" not in response.text
+    db.refresh(team)
+    assert team.color == original and ledger_version(db) == version

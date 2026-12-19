@@ -373,3 +373,61 @@ def test_reentered_carry_after_new_account_was_registered_survives_save(auth_cli
     saved = auth_client.post("/drafts/save", data=reopened)
     assert saved.status_code == 200
     assert review_fields(auth_client.get(url))["carry_0"] == "85"
+
+
+def test_legacy_sheet_resumes_coordinate_without_cell_checks(auth_client, db):
+    from app.services.drafts import DraftError, verify_draft_for_confirm
+
+    data = workbook_data(rows=[[1, "person", "", "합성", "", 100, "0012", 12, "", 0]])
+    fields = review_fields(_post_sheet(auth_client, data))
+    draft = db.get(MonthlyDraft, fields["draft_id"])
+    with pytest.raises(DraftError, match="Excel"):
+        verify_draft_for_confirm(
+            db,
+            draft_id=draft.id,
+            owner_id=draft.owner_id,
+            version=str(draft.version),
+            request_key=draft.request_key,
+        )
+    legacy = json.loads(draft.payload_json)
+    legacy.pop("cell_checks")
+    draft.payload_json = json.dumps(legacy)
+    db.commit()
+    opened = auth_client.get("/drafts/" + draft.id)
+    assert 'name="confirm_point_no_0"' in opened.text
+    fields = review_fields(opened)
+    fields.update(point_no_0="00000012")
+    checked = auth_client.post("/monthly/review", data=fields)
+    assert checked.status_code == 200 and review_fields(checked)["review_token"]
+
+
+def test_sheet_sequence_formula_must_be_fixed_in_file(auth_client):
+    data = workbook_data(modify=lambda book: setattr(book["요청서"]["A5"], "value", "=1+1"))
+    first = _post_sheet(auth_client, data)
+    for _ in range(2):
+        assert first.status_code == 400 and "원본 파일에서 수정" in first.text
+        values = review_fields(first)
+        assert "=1+1" in values["source_line_0"] and not values["review_token"]
+        first = auth_client.post("/monthly/review", data={**values, "confirm_sequence_0": "yes"})
+
+
+def test_fork_expired_draft_uses_only_preserved_screen_values(auth_client, db):
+    from datetime import timedelta
+
+    from app.models import utcnow
+
+    form = review_fields(auth_client.post("/monthly/review", data=request_data()))
+    original = db.get(MonthlyDraft, form["draft_id"])
+    original.expires_at = utcnow() - timedelta(seconds=5)
+    db.commit()
+    fork = auth_client.post("/drafts/save", data={**form, "fork": "yes", "note_0": "새 입력"})
+    assert fork.status_code == 200 and fork.json()["draft_id"] != original.id
+    assert (
+        review_fields(auth_client.get("/drafts/" + fork.json()["draft_id"]))["note_0"] == "새 입력"
+    )
+    assert (
+        auth_client.post(
+            "/drafts/save", data={**form, "fork": "yes", "draft_id": "missing-id"}
+        ).status_code
+        == 404
+    )

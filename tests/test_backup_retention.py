@@ -111,3 +111,27 @@ def test_retention_failure_never_turns_a_completed_write_into_an_error(
         assert reader.query(Team).filter_by(name="성공한 변경").count() == 1
     assert first.exists() and backup.validate_backup(second)
     assert backup.recovery_status(source)["backup"]["status"] == "verified"
+
+
+def test_owner_change_and_incomplete_manifest_leave_prior_backup_intact(client, db, tmp_path):
+    import uuid
+
+    source, first = _prepare(tmp_path)
+    folder = first.parent
+    original_owner = first.name.split("-")[0]
+    partial = folder / f"{original_owner}-incomplete.db"
+    partial.write_bytes(b"not a complete copy")
+    db.execute(text("BEGIN IMMEDIATE"))
+    second = backup.before_write(db, lambda: backup.backup_database(source=source, keep=1))
+    source.with_name("." + source.name + ".backup-owner").write_text(uuid.uuid4().hex)
+    db.commit()
+    backup.shutdown_retention()
+    assert backup.validate_backup(first) and backup.validate_backup(second)
+    assert partial.exists()
+
+
+def test_unreadable_old_manifest_does_not_count_toward_retention(tmp_path):
+    source, first = _prepare(tmp_path)
+    first.with_suffix(".json").write_text("{")
+    second = backup.backup_database(source=source, keep=1)
+    assert first.exists() and backup.validate_backup(second)
