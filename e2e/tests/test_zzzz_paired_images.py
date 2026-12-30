@@ -24,7 +24,7 @@ def test_paired_images_keep_document_notice_after_first_row_deleted(page):
     assert page.locator("#rows .name-review-warning").first.is_visible()
     # 기본 Mock의 세 자리 번호는 네 자리 명단에서 자동 보완하지 않는다.
     notice = page.locator('input[name="import_notice"]').input_value()
-    assert "자동 연결에 사용하지 않은 3명" in notice
+    assert "4자리 개인번호를 한 명도 읽지 못했습니다" in notice
     page.locator("#rows .row-del").first.click()
     with page.expect_navigation():
         page.click('button:has-text("수정 내용 재검수")')

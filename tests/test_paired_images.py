@@ -62,7 +62,8 @@ def test_unique_match_keeps_payment_order_values_and_source():
     ],
 )
 def test_ambiguous_or_invalid_roster_never_supplies_number(changes):
-    paired = merge_roster([payment()], [replace(roster(), **changes)])
+    # 다른 인원의 번호는 정상으로 읽힌 명단이다. 한 명도 읽지 못한 명단은 문서 안내로 구분한다.
+    paired = merge_roster([payment()], [replace(roster(), **changes), roster(name="합성나")])
     result = paired.rows
     assert result[0].personal_no == ""
     assert result[0].source_issue and result[0].source_warning

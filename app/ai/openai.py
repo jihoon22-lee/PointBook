@@ -120,7 +120,9 @@ class OpenAIProvider(VisionProvider):
             max_response_bytes=self._max_response_bytes,
             transport=self._transport,
         )
-        return parse_rows(self._rows_text(load_json(document)), roster=roster or names_only)
+        return parse_rows(
+            self._rows_text(load_json(document)), roster=roster, names_only=names_only
+        )
 
     @staticmethod
     def _rows_text(data: Any) -> str:
