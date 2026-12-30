@@ -12,7 +12,7 @@
 - [사진 인식 오프라인 평가](docs/recognition-evaluation.md) — 합성 요청서 생성과 로컬 판독 결과 채점
 - [개발 에이전트 작업 안내](docs/agent-workflow.md) — 지침·skills, 격리 검증, 운영 명령 구분
 
-현재 버전: **v1.8.3**
+현재 버전: **v1.8.4**
 
 ## 주요 기능
 
