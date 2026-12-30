@@ -320,7 +320,7 @@ async def _parse_uploaded_file(
         [(data, filename, False), (roster_data, roster_file.filename or "", True)]
     )
     paired = await anyio.to_thread.run_sync(merge_roster, payment.rows, roster_read.rows)
-    notice = join_notices(payment.notice, roster_read.notice, paired.import_notice)
+    notice = join_notices(paired.import_notice, payment.notice, roster_read.notice)
     return paired.rows, "image", FormData([*form.multi_items(), ("import_notice", notice)])
 
 

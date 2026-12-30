@@ -59,7 +59,11 @@ def _documents(notice: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]
 
 
 def can_recover_roster(import_notice: str) -> bool:
-    return _documents(import_notice) is not None
+    documents = _documents(import_notice)
+    # 번호를 읽지 못한 명단은 다시 대조해도 보완할 값이 없다.
+    return documents is not None and any(
+        re.fullmatch(r"[0-9]{4}", row["personal_no"].strip()) for row in documents[0]
+    )
 
 
 def _by_identity(records: list[dict[str, str]]) -> dict[tuple[str, str], list[dict[str, str]]]:

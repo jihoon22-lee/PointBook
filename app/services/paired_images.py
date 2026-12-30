@@ -8,6 +8,12 @@ from dataclasses import dataclass, replace
 from app.services.name_checks import MAX_NAME_CANDIDATES, normalized_grade, similar_final_consonant
 from app.services.parsing import ROW_FIELDS, RawRequestRow
 
+_PERSONAL_NO = re.compile(r"[0-9]{4}")
+NUMBERLESS_NOTICE = (
+    "개인번호 명단에서 4자리 개인번호를 한 명도 읽지 못했습니다. 명단 양식이 바뀌었거나 사진이 "
+    "흐릴 수 있습니다. 번호를 직접 입력하거나, 제목을 포함한 붙여넣기로 다시 입력하세요."
+)
+
 
 @dataclass
 class PairedRequest:
@@ -52,12 +58,19 @@ class _RosterIndex:
         ]
 
 
+def _has_number(row: RawRequestRow) -> bool:
+    return _PERSONAL_NO.fullmatch(row.personal_no.strip()) is not None
+
+
 def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> PairedRequest:
     """양쪽에서 유일한 팀·계급·이름만 결합하며 중복/불일치는 사람이 확인한다."""
     rows = [replace(row) for row in payments]
     payment_counts = Counter(_key(row) for row in rows)
     by_roster = _RosterIndex(roster)
     used: set[int] = set()
+    # 번호를 하나도 못 읽은 명단은 문서 안내로 한 번 알리고 번호 없는 행에는 같은 경고를 붙이지 않는다.
+    # 그 행은 연결 전까지 확정할 수 없다. 지급표에 번호가 있는 행은 대조하지 못했다는 경고를 유지한다.
+    numberless = bool(roster) and not any(_has_number(row) for row in roster)
     for original, row in zip(payments, rows, strict=True):
         key = _key(row)
         candidates = by_roster.exact.get(key, [])
@@ -71,7 +84,7 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
             and match is not None
             and not match[1].source_issue
             and match[1].account_type == row.account_type == "person"
-            and re.fullmatch(r"[0-9]{4}", match[1].personal_no.strip())
+            and _has_number(match[1])
         ):
             index, other = match
             used.add(index)
@@ -79,9 +92,11 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
                 warning = "지급표와 개인번호 명단의 번호가 다릅니다. 두 원문을 확인하세요."
             else:
                 row.personal_no = other.personal_no.strip()
-        else:
+        elif not numberless or row.personal_no.strip() or row.point_no.strip():
             warning = (
-                "개인번호 명단과 팀·계급·이름이 다르거나 중복/불완전합니다. 후보를 확인해 개인번호를 입력하세요."
+                "명단에서 이 인원의 개인번호 4자리를 읽지 못했습니다. 원본을 확인해 개인번호를 입력하세요."
+                if match is not None and not _has_number(match[1])
+                else "개인번호 명단과 팀·계급·이름이 다르거나 중복/불완전합니다. 후보를 확인해 개인번호를 입력하세요."
                 if related
                 else "개인번호 명단에서 이름을 찾지 못했습니다. 개인번호 또는 기존 인원을 직접 확인하세요."
             )
@@ -112,7 +127,9 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
         )
     unused = [other for i, other in enumerate(roster) if i not in used]
     notice = ""
-    if unused:
+    if unused and numberless:
+        notice = NUMBERLESS_NOTICE
+    elif unused:
         detail = "; ".join(
             f"{other.team} {other.grade} {other.name} {other.personal_no}" for other in unused
         )
@@ -120,6 +137,7 @@ def merge_roster(payments: list[RawRequestRow], roster: list[RawRequestRow]) -> 
             f"개인번호 명단 중 자동 연결에 사용하지 않은 {len(unused)}명: {detail}. "
             "지급표와 대조하세요. 명단만 보고 충전 행을 추가하지 않았습니다."
         )
+    if unused:
         notice += "\n미사용 명단 원문: " + json.dumps(
             [_source(row) for row in unused], ensure_ascii=False
         )

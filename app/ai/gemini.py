@@ -31,7 +31,9 @@ ROSTER_PROMPT = """이미지 속 팀별 개인번호 명단의 모든 인원 행
 사진이 기울어져 있으면 행의 선을 따라 팀 경계를 확인하며, 모르는 팀은 추정하지 않는다.
 '경.김합성'처럼 계급.이름을 분리하고
 경=소방경, 위=소방위, 장=소방장, 교=소방교, 사=소방사로 계급을 적는다.
-인원 옆 4자리 개인번호를 선행 0을 보존해 personal_no에 적는다. 전화/내선/인원수/제목은 인원이 아니다.
+인원 옆에 인쇄된 번호를 personal_no에 적는다. 4자리 개인번호일 수도 있고 휴대전화 전체 번호일 수도 있다.
+어느 쪽이든 선행 0과 모든 자릿수를 인쇄된 그대로 적고, 일부만 잘라 적거나 전화번호라는 이유로 비우지 마라.
+대표전화·내선·인원수·제목·공석만 있는 줄은 인원이 아니다.
 명단의 순서나 다른 인원을 근거로 번호를 추정하지 마라. 불완전 인원 행도 버리지 마라.
 point_no와 amount는 빈 문자열, account_type은 person, 모르는 셀은 빈 문자열로 둔다.
 설명이나 코드펜스를 붙이지 마라."""
@@ -134,7 +136,9 @@ class GeminiProvider(VisionProvider):
             max_response_bytes=self._max_response_bytes,
             transport=self._transport,
         )
-        return parse_rows(self._response_text(load_json(document)), roster=roster or names_only)
+        return parse_rows(
+            self._response_text(load_json(document)), roster=roster, names_only=names_only
+        )
 
     @staticmethod
     def _response_text(data: Any) -> str:
